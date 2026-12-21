@@ -116,6 +116,21 @@ def heuristic_plan(recon: SiteRecon, page_cap: int) -> CrawlPlan:
     )
 
 
+def _failed_over(fallback: CrawlPlan, client: LLMClient) -> CrawlPlan:
+    """The heuristic plan, saying the model was tried and why it was not used.
+
+    `heuristic_plan` says "No LLM key configured", which is only true when the
+    stage never ran. On 21 Dec 2026 a key was configured but the gateway refused
+    every call (its upstream connection was banned), and every plan page said "no
+    key", which sent the diagnosis to the wrong place.
+    """
+    reason = client.usage.fallbacks[-1] if client.usage.fallbacks else "no usable answer"
+    fallback.reasoning = (
+        f"The AI plan failed ({reason[:300]}); templates classified by URL shape alone."
+    )
+    return fallback
+
+
 async def plan_crawl(
     client: LLMClient,
     brief: str,
@@ -135,12 +150,12 @@ async def plan_crawl(
         schema_name="crawl_plan",
     )
     if data is None:
-        return fallback
+        return _failed_over(fallback, client)
 
     parsed = CrawlPlan.from_dict({**data, "source": "llm"})
     if not parsed.rules:
         client.usage.record_fallback(Stage.PLAN, "plan contained no rules")
-        return fallback
+        return _failed_over(fallback, client)
 
     # A model that skips templates must not silently drop them from the crawl.
     # Anything it did not rule on keeps its heuristic rule.

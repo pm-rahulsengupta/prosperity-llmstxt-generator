@@ -107,7 +107,7 @@ def test_the_crawl_reports_the_count_rather_than_swallowing_it():
 
     from app.jobs import tasks
 
-    source = inspect.getsource(tasks.generate_task)
+    source = inspect.getsource(tasks._generate)
 
     assert "needs_javascript" in source, "the ladder rescues these silently again"
     assert "js_only" in source

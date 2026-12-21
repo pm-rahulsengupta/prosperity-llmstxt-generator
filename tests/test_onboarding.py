@@ -574,6 +574,7 @@ def test_the_run_page_renders_its_actions():
                 size_warnings=[],
                 created_at=None,
                 plan_source="llm",
+                generate_full=False,
             ),
             plan=SimpleNamespace(rules=[], site_pattern="agency_services", reasoning=""),
             pages=[],

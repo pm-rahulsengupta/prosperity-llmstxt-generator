@@ -68,6 +68,14 @@ class Settings(BaseSettings):
     crawl_obey_robots: bool = True
     crawl_default_max_pages: int = 500
 
+    # --- Job limits ---------------------------------------------------------
+    # The worker runs one job at a time (see app/jobs/worker.py), so a job that
+    # never returns blocks every job queued after it. One generate job hung for
+    # 35 days in Dec 2026 and nothing else ran in that time. A deadline turns a
+    # hang into a failed run that says why.
+    job_timeout_preflight_minutes: int = Field(default=15, ge=1)
+    job_timeout_generate_minutes: int = Field(default=180, ge=5)
+
     # --- Firecrawl (last-resort fetch fallback, billed per page) -----------
     firecrawl_api_key: str = ""
 

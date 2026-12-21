@@ -109,6 +109,31 @@ _HOLDING: dict[ComponentState, str] = {
 }
 
 
+#: Files only an llms.txt run produces. When one is missing, the honest reason is
+#: that no finished run has produced it -- not that the tool cannot. The generic
+#: MISSING line told operators llms.txt was "not something this tool can
+#: generate", on the tool that exists to generate it, and they went looking for a
+#: developer instead of starting a run.
+_RUN_BUILT: dict[str, str] = {
+    "llms.txt": "Built by an llms.txt run. No finished run has produced it yet; "
+    "start one from the overview.",
+    "md/": "Built by an llms.txt run. No finished run has produced it yet; "
+    "start one from the overview.",
+    "okf/": "Built by an llms.txt run. No finished run has produced it yet; "
+    "start one from the overview.",
+    "llms-full.txt": 'Built by an llms.txt run with "Also build llms-full.txt" '
+    "ticked. No finished run has produced it yet.",
+}
+
+
+def _holding_for(status) -> str:
+    if status.state is ComponentState.MISSING:
+        built_by_run = _RUN_BUILT.get(status.component.artifact)
+        if built_by_run:
+            return built_by_run
+    return _HOLDING.get(status.state, "")
+
+
 def look_for(status) -> Look:
     """How one `ComponentStatus` should read.
 
@@ -124,7 +149,7 @@ def look_for(status) -> Look:
         return Look(NOT_APPLICABLE, Tone.QUIET)
     if state is ComponentState.LIVE:
         return Look(PUBLISHED, Tone.GOOD)
-    return Look(NOT_PUBLISHED, Tone.BAD, _HOLDING.get(state, ""))
+    return Look(NOT_PUBLISHED, Tone.BAD, _holding_for(status))
 
 
 #: The probe's own four-state vocabulary, for the overview's surface table.

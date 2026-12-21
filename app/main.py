@@ -1926,6 +1926,7 @@ async def import_screaming_frog(
     site_url: str = Form(...),
     export: UploadFile = File(...),
     max_urls: int = Form(0),
+    generate_full: bool = Form(False),
     user: User = Depends(require_user),
     session: AsyncSession = Depends(get_session),
 ):
@@ -2003,6 +2004,9 @@ async def import_screaming_frog(
 
     run = await repo.create_run(session, normalised, created_by=user.email, source=SOURCE_IMPORT)
     run.max_pages = len(entries)
+    # Imports had no way to ask for this, so an imported run never had an
+    # llms-full.txt, and neither did any re-run of one (the flag is copied).
+    run.generate_full = bool(generate_full)
 
     plan = CrawlPlan(
         site_name=(config.label if config and config.label else domain),

@@ -324,7 +324,7 @@ def test_the_pipeline_reads_the_switch_from_the_approved_plan():
 
     from app.jobs import tasks
 
-    source = inspect.getsource(tasks.generate_task)
+    source = inspect.getsource(tasks._generate)
 
     assert "generate_full=wants_full" in source
     assert "run.generate_full" in source, "read from the column, while the run is attached"

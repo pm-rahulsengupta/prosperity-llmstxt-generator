@@ -20,6 +20,10 @@
         <div class="stat"><div class="k">Size tier</div><div class="v">{{ run.size_tier }}</div></div>
         <div class="stat"><div class="k">Page cap</div><div class="v">{{ run.max_pages or '—' }}</div></div>
         <div class="stat"><div class="k">Plan</div><div class="v">{{ run.plan_source }}</div></div>
+        {# Shown because nothing else on this page says it, and re-runs copy it:
+           without it there is no way to tell before approving whether this run
+           will produce an llms-full.txt. #}
+        <div class="stat"><div class="k">llms-full.txt</div><div class="v">{{ 'yes' if run.generate_full else 'no' }}</div></div>
     </div>
     {% if run.size_warnings %}
     <ul class="notes">

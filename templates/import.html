@@ -26,6 +26,14 @@
                        placeholder="all">
             </div>
         </div>
+        <label class="check">
+            <input type="checkbox" name="generate_full" value="true">
+            <span>Also build <code>llms-full.txt</code></span>
+            <span class="hint">
+                The whole corpus in one file, for agents that want to read rather
+                than navigate. Off unless the goal is to be read and cited.
+            </span>
+        </label>
 
         <div class="field spaced">
             <label for="export">Internal &rarr; All, exported as CSV</label>

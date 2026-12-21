@@ -37,6 +37,7 @@ from app.db import repo
 from app.db.base import session_scope
 from app.db.models import SOURCE_IMPORT, RunStatus
 from app.jobs.queue import QUEUE_CRAWL, app
+from app.jobs.recovery import run_with_deadline
 from app.llm.client import LLMClient, LLMUsage
 from app.llm.prompts.plan import CrawlPlan
 from app.llm.stages import (
@@ -102,6 +103,15 @@ async def _abort_if_cancelled(rid: uuid.UUID, stage: str) -> None:
 @app.task(name="preflight", queue=QUEUE_CRAWL, retry=2)
 async def preflight_task(run_id: str, requested_max_pages: int = 0) -> None:
     """Recon, size check and crawl plan. Stops at the review gate, crawls nothing."""
+    await run_with_deadline(
+        uuid.UUID(run_id),
+        "preflight",
+        get_settings().job_timeout_preflight_minutes,
+        _preflight(run_id, requested_max_pages),
+    )
+
+
+async def _preflight(run_id: str, requested_max_pages: int = 0) -> None:
     settings = get_settings()
     rid = uuid.UUID(run_id)
 
@@ -348,6 +358,15 @@ def _entry_from_row(row) -> PageEntry:
 @app.task(name="generate", queue=QUEUE_CRAWL, retry=1)
 async def generate_task(run_id: str) -> None:
     """Crawl, triage, summarise, assemble, review. Runs only after plan approval."""
+    await run_with_deadline(
+        uuid.UUID(run_id),
+        "generate",
+        get_settings().job_timeout_generate_minutes,
+        _generate(run_id),
+    )
+
+
+async def _generate(run_id: str) -> None:
     settings = get_settings()
     rid = uuid.UUID(run_id)
     usage = LLMUsage()

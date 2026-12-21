@@ -230,9 +230,10 @@ def test_preflight_fails_a_blocked_site_before_it_pays_for_a_plan():
     """
     import inspect
 
-    from app.jobs.tasks import preflight_task
+    # The task itself only applies the deadline; the stages live in `_preflight`.
+    from app.jobs.tasks import _preflight
 
-    source = inspect.getsource(preflight_task)
+    source = inspect.getsource(_preflight)
     guard = source.split("shut_out", 1)
 
     assert len(guard) == 2, "preflight no longer checks whether it was shut out"
