@@ -64,7 +64,7 @@ def test_cancellation_is_checked_between_stages_not_only_recorded():
 
     from app.jobs import tasks
 
-    source = inspect.getsource(tasks.generate_task)
+    source = inspect.getsource(tasks._generate)
 
     assert source.count("_abort_if_cancelled") >= 3
     for stage in ("crawl", "triage", "summarise"):
@@ -79,7 +79,7 @@ def test_a_cancelled_run_is_not_recorded_as_a_failure():
 
     from app.jobs import tasks
 
-    source = inspect.getsource(tasks.generate_task)
+    source = inspect.getsource(tasks._generate)
     block = source.split("except Cancelled:")[1].split("except Exception")[0]
     # Comments only, stripped: the prose in this handler explains why it does not
     # re-raise, and searching it for "raise" finds the explanation rather than

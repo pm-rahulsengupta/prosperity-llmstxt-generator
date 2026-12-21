@@ -35,19 +35,28 @@ logger = logging.getLogger(__name__)
 
 # Templates that are almost never worth a crawl slot on any site. These are the
 # deterministic prior; the LLM may override them, a human may override the LLM.
+# Every single-word path segment is bounded. Unanchored, `/search` matched
+# `/services/search-engine-optimisation/{slug}`, `/cart` matched
+# `/services/cartage-and-logistics`, `/account` matched `/accounting-services`
+# and `/feed` matched `/feedback` -- so a client's actual service pages were
+# dropped from the crawl plan before the model or the operator ever saw them,
+# and the exclusion read as a considered decision rather than a bug.
+#
+# `(?=/|$|\?)` rather than ``: a word boundary is satisfied by the `-` in
+# `/search-engine`, which is exactly the case that was wrong.
 JUNK_PATTERNS = (
     r"/page/\{",
     r"/tag/",
     r"/tags/",
     r"/author/",
     r"/category/\{[^}]+\}/page",
-    r"/search",
-    r"/cart",
-    r"/checkout",
-    r"/account",
-    r"/login",
+    r"/search(?=/|$|\?)",
+    r"/cart(?=/|$|\?)",
+    r"/checkout(?=/|$|\?)",
+    r"/account(?=/|$|\?)",
+    r"/login(?=/|$|\?)",
     r"/wp-json",
-    r"/feed",
+    r"/feed(?=/|$|\?)",
     r"\?",
     r"/amp$",
     r"/print$",
@@ -107,6 +116,21 @@ def heuristic_plan(recon: SiteRecon, page_cap: int) -> CrawlPlan:
     )
 
 
+def _failed_over(fallback: CrawlPlan, client: LLMClient) -> CrawlPlan:
+    """The heuristic plan, saying the model was tried and why it was not used.
+
+    `heuristic_plan` says "No LLM key configured", which is only true when the
+    stage never ran. On 21 Dec 2026 a key was configured but the gateway refused
+    every call (its upstream connection was banned), and every plan page said "no
+    key", which sent the diagnosis to the wrong place.
+    """
+    reason = client.usage.fallbacks[-1] if client.usage.fallbacks else "no usable answer"
+    fallback.reasoning = (
+        f"The AI plan failed ({reason[:300]}); templates classified by URL shape alone."
+    )
+    return fallback
+
+
 async def plan_crawl(
     client: LLMClient,
     brief: str,
@@ -126,12 +150,12 @@ async def plan_crawl(
         schema_name="crawl_plan",
     )
     if data is None:
-        return fallback
+        return _failed_over(fallback, client)
 
     parsed = CrawlPlan.from_dict({**data, "source": "llm"})
     if not parsed.rules:
         client.usage.record_fallback(Stage.PLAN, "plan contained no rules")
-        return fallback
+        return _failed_over(fallback, client)
 
     # A model that skips templates must not silently drop them from the crawl.
     # Anything it did not rule on keeps its heuristic rule.
@@ -250,8 +274,28 @@ async def suggest_brief(
     return parsed
 
 
-def select_urls(recon: SiteRecon, plan: CrawlPlan, page_cap: int) -> list[str]:
-    """Turn a plan into the actual crawl list, in priority order and inside budget."""
+def select_urls(
+    recon: SiteRecon,
+    plan: CrawlPlan,
+    page_cap: int,
+    brief: SiteBrief | None = None,
+) -> list[str]:
+    """Turn a plan into the actual crawl list, in priority order and inside budget.
+
+    `brief` carries the operator's answers. Only ``must_appear`` is read here, and
+    it is read because the onboarding form promises it is: the question is labelled
+    *"Absolute. Joins the identity set, which no traffic rule can exclude"*, and
+    until now that was true of exactly one thing -- the group verdict in
+    `core/metrics._apply_overrides`. It was never true of the crawl. A URL the
+    operator named could be excluded by a template rule, or fall past
+    ``ordered[:page_cap]``, and a page that is not fetched cannot appear in any
+    file assembled afterwards.
+
+    Measured on the stranded redspot.com.au run: 173 named URLs, a plan with 44
+    include rules and a 400-page cap over 442 sitemap URLs, and
+    ``/vehicles/van-hire/tradies/`` fell off the end of the truncation. Nothing
+    reported it, because from the crawl's point of view nothing had gone wrong.
+    """
     by_template: dict[str, list[str]] = {
         template.template: _urls_for(template, recon) for template in recon.templates
     }
@@ -284,6 +328,7 @@ def select_urls(recon: SiteRecon, plan: CrawlPlan, page_cap: int) -> list[str]:
 
     selected.sort(key=lambda pair: pair[0])
     ordered = list(dict.fromkeys(url for _, url in selected))
+    ordered = [url for url in ordered if url not in _excluded(ordered, plan)]
 
     # The homepage is the single most useful page in the file and can be excluded by
     # an over-eager rule. It is always crawled.
@@ -291,7 +336,117 @@ def select_urls(recon: SiteRecon, plan: CrawlPlan, page_cap: int) -> list[str]:
     if home not in ordered and recon.site_url not in ordered:
         ordered.insert(0, home)
 
-    return ordered[:page_cap] if page_cap > 0 else ordered
+    return _with_required(ordered, recon, brief, page_cap)
+
+
+def _specificity(template: str) -> tuple[int, int]:
+    """How precisely a template names a URL. Higher is more specific.
+
+    Literal segments first, then length. `/{slug}/feedback` names one page;
+    `/{slug}/{slug}` names every two-segment path on the site. Both match
+    `/customer-service/feedback/`, and only one of them was written about it.
+    """
+    parts = [p for p in template.strip("/").split("/") if p]
+    return (sum(1 for p in parts if "{" not in p), len(template))
+
+
+def _excluded(urls: list[str], plan: CrawlPlan) -> set[str]:
+    """URLs an exclude rule names more precisely than any include rule does.
+
+    The loop above asks each *template* whether it is included and collects the
+    URLs of the ones that are. A URL matches by shape, so it belongs to every
+    template it fits -- `/customer-service/feedback/` is a member of both
+    `/{slug}/{slug}` and `/{slug}/feedback` -- and an exclude rule therefore only
+    ever declined to add its own list. It never removed what a broader include had
+    already added. Excluding was a no-op wherever a wider include existed, which on
+    any real plan is everywhere.
+
+    Measured on redspot.com.au: the planner wrote twelve exclude rules -- careers
+    sub-pages, a damage report form, a feedback form, a sponsorship page -- every
+    one of them naming a real cluster, and all twelve URLs were selected for the
+    crawl. Nothing reported it. This is the control the review gate is built
+    around: "one line here can exclude four thousand URLs before anything is
+    fetched", and on a site the size of CarsGuide it is also the bill.
+
+    Precedence is by specificity rather than by rule order, because the planner
+    emits general and specific rules together and neither position nor priority
+    says which was meant to win. The rule that names a URL most precisely is the
+    one written about it. A tie -- two templates equally specific, one including
+    and one excluding -- resolves to exclude, which is the recoverable direction:
+    a page wrongly left out is visible as a gap at the review gate, and a page
+    wrongly fetched has already been paid for and may already be in the file.
+
+    `must_appear` still overrides this. An operator naming a URL outranks a
+    template rule, and `_with_required` runs after.
+    """
+    rules = [(rule, _specificity(rule.template)) for rule in plan.rules]
+    if not any(not rule.includes for rule, _ in rules):
+        return set()
+
+    # Grouped by segment count so each URL is tested only against the templates it
+    # could possibly match. Without it this is every URL against every rule, which
+    # on CarsGuide's 11,909 URLs and 397 templates is 4.7M shape comparisons.
+    by_depth: dict[int, list] = {}
+    for rule, weight in rules:
+        depth = len([p for p in rule.template.strip("/").split("/") if p])
+        by_depth.setdefault(depth, []).append((rule, weight))
+
+    excluded: set[str] = set()
+    for url in urls:
+        segments = [s for s in urlparse(url).path.strip("/").split("/") if s]
+        matches = [
+            (weight, rule)
+            for rule, weight in by_depth.get(len(segments), ())
+            if _matches(url, rule.template)
+        ]
+        if not matches:
+            continue
+        best = max(weight for weight, _ in matches)
+        # Exclude wins a tie: see the docstring on which direction is recoverable.
+        if any(not rule.includes for weight, rule in matches if weight == best):
+            excluded.add(url)
+    return excluded
+
+
+def _with_required(
+    ordered: list[str],
+    recon: SiteRecon,
+    brief: SiteBrief | None,
+    page_cap: int,
+) -> list[str]:
+    """Apply the cap without dropping a URL the operator declared must appear.
+
+    The named URLs move to the front rather than being appended after the
+    truncation. Appending would keep them in the list and change which page is
+    dropped for each one added, silently trading an operator's explicit choice
+    against the planner's priority order at the boundary. Promoting states the
+    precedence the form already claims: what a person named outranks what a
+    template inferred.
+
+    Matched against the recon inventory, so a typo, a stale URL or a page the
+    sitemap does not list adds nothing to the crawl -- `must_appear` is a claim
+    about priority, not a licence to fetch a URL discovery never found. Two of
+    redspot's 173 are exactly that case.
+
+    Order among the promoted URLs is the plan's own, so a run whose named set is
+    already inside the cap selects precisely what it selected before. Nothing here
+    can lengthen a crawl beyond `page_cap`.
+    """
+    if not brief or not brief.must_appear:
+        return ordered[:page_cap] if page_cap > 0 else ordered
+
+    known = set(recon.urls)
+    required = {url for url in brief.must_appear if url in known}
+    if not required:
+        return ordered[:page_cap] if page_cap > 0 else ordered
+
+    promoted = [url for url in ordered if url in required]
+    # A named URL that discovery found but the plan excluded still belongs in the
+    # crawl: "regardless of what the numbers say" covers a rule as much as a score.
+    promoted += [url for url in recon.urls if url in required and url not in set(ordered)]
+    rest = [url for url in ordered if url not in required]
+
+    return (promoted + rest)[:page_cap] if page_cap > 0 else promoted + rest
 
 
 def _urls_for(template: PathTemplate, recon: SiteRecon) -> list[str]:

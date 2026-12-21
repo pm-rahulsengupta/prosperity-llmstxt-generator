@@ -36,7 +36,7 @@ from app.core.rules.full_rules import (
     DEFAULT_MAX_TOKENS,
     REPEAT_THRESHOLD,
 )
-from app.core.text import domain_of
+from app.core.text import domain_of, unquoted
 
 # Default ceiling for llms-full.txt. Roughly 1M characters ~ 250k tokens.
 # Derived from the budget FULL-009 enforces rather than written out, because the
@@ -154,6 +154,23 @@ def apply_manual_order(sections: list[Section], order: list[str]) -> list[Sectio
     return ordered
 
 
+def _unquoted(summary: str) -> str:
+    """The summary without a blockquote marker it arrived carrying.
+
+    The spec allows exactly one `>` on the summary and this renderer supplies it,
+    so a summary that already begins with one produces `> > ...`. Measured on the
+    redspot.com.au run: the model returned its blurb pre-quoted, the file shipped
+    with a double-nested blockquote, and the run's own QA stage reported it as a
+    spec violation -- the check caught what the renderer had no reason to expect.
+
+    It is fixed here rather than in the summarise stage because the renderer is
+    where the invariant lives, and a summary can also be typed by hand in the run
+    form. Every leading marker is removed, not just one: `>>` and `> > ` are both
+    a person or a model saying "this is the quote", twice.
+    """
+    return unquoted(summary)
+
+
 def _link_line(page: PageEntry) -> str:
     return f"- [{page.display_title}]({page.url}): {page.description}"
 
@@ -167,6 +184,7 @@ def render_llmstxt(
     pattern: str = PATTERN_CATALOG,
     generated_on: date | None = None,
     include_full_reference: bool = True,
+    notes: str = "",
 ) -> str:
     """Build the llms.txt body.
 
@@ -177,9 +195,21 @@ def render_llmstxt(
     lines: list[str] = [f"# {site_name}\n"]
 
     # The blockquote is required by the spec, so there is always a fallback.
-    lines.append(
-        f"> {site_summary}\n" if site_summary else f"> Official website content for {domain}.\n"
-    )
+    summary = _unquoted(site_summary)
+    lines.append(f"> {summary}\n" if summary else f"> Official website content for {domain}.\n")
+
+    # The prose block the spec allows between the blockquote and the first H2:
+    # "zero or more markdown sections of any type except headings". It is where
+    # disambiguation an agent would otherwise get wrong belongs -- two brands
+    # sharing a name, a product line that was retired.
+    #
+    # `Run.notes` has existed since the schema was written, `edits.set_notes`
+    # validated it and refused headings, and `main` persisted it. Nothing ever
+    # rendered it, so the operation reported success and changed no file. It goes
+    # before the full-file reference because it is about the site and that line is
+    # about this bundle.
+    if notes.strip():
+        lines.append(notes.strip() + "\n")
 
     if include_full_reference:
         base = site_url.rstrip("/")
@@ -206,11 +236,20 @@ def render_llms_full(
     site_name: str,
     pages: list[PageEntry],
     max_chars: int = DEFAULT_FULL_MAX_CHARS,
+    site_summary: str = "",
 ) -> str:
     """Build llms-full.txt, most important page first, within a character budget.
 
     Pages are emitted in importance order so that a truncated file keeps the pages
     that matter. Truncation is stated in the file rather than left silent.
+
+    `site_summary` is the same blockquote the index carries, and XF-001 exists to
+    check that the two agree: they are one claim about one organisation, and two
+    different ones mean one file was regenerated and the other was not, with no way
+    for a reader to tell which is current. It was never passed, so the full file
+    had no blockquote at all and XF-001 failed on every one this tool has produced
+    -- reported as "the full file has no blockquote summary" against redspot's
+    otherwise clean pair.
     """
     with_content = [p for p in pages if p.markdown]
     if not with_content:
@@ -224,6 +263,10 @@ def render_llms_full(
     shared, bodies = hoist_repeated(bodies)
 
     parts = [f"# {site_name}\n"]
+    # Counted against the budget like everything else, and placed before the shared
+    # section so the file opens the way the index does.
+    if summary := _unquoted(site_summary):
+        parts.append(f"\n> {summary}\n")
     if shared:
         parts.append(_shared_section(shared))
     used = sum(len(part) for part in parts)
@@ -299,17 +342,18 @@ def build_result(
     generated_on: date | None = None,
     generate_full: bool = True,
     full_max_chars: int = DEFAULT_FULL_MAX_CHARS,
+    notes: str = "",
 ) -> GenerationResult:
     """Assemble both files into a `GenerationResult`. Validation is applied separately."""
     ordered = order_sections(sections, pattern)
     llmstxt = render_llmstxt(
-        site_url, site_name, site_summary, ordered, optional, pattern, generated_on
+        site_url, site_name, site_summary, ordered, optional, pattern, generated_on, notes=notes
     )
 
     llms_full = ""
     if generate_full:
         included = [p for s in ordered for p in s.pages] + list(optional)
-        llms_full = render_llms_full(site_name, included, full_max_chars)
+        llms_full = render_llms_full(site_name, included, full_max_chars, site_summary=site_summary)
 
     return GenerationResult(
         site_url=site_url,
@@ -321,4 +365,5 @@ def build_result(
         llmstxt=llmstxt,
         llms_full=llms_full,
         pages_total=pages_total,
+        notes=notes,
     )

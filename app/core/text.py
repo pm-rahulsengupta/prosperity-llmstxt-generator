@@ -22,6 +22,70 @@ _TITLE_SEPARATORS = (" | ", " - ", " \u2013 ", " \u2014 ", " : ")
 _MIN_KEEP_RATIO = 0.4
 
 
+def same_site(url: str, site: str) -> bool:
+    """Whether `url` is on `site`, or on a subdomain of it.
+
+    Three rules judged this with `host in url`, which is wrong in both
+    directions and wrong in the direction that matters:
+
+    * `"redspot.com.au" in "redspot.com.au.attacker.net"` is **True**, so a
+      suffix-extended lookalike passed as the site's own. AGT-009 exists because
+      "a file quietly directing agents elsewhere is how a hijack looks", and it
+      passed the hijack. CAT-001 searched the whole URL rather than the host, so
+      `https://evil.example/?ref=redspot.com.au` passed it too, on a file whose
+      own failure message is "Software will connect to it."
+    * `myredspot.com.au` contains `redspot.com.au` and is a different company.
+    * In the other direction, a site filed as `www.example.com` matched nothing
+      on `example.com`, so every same-site URL read as cross-origin. That is the
+      `rewrite_links` bug from this morning, unfixed in three more places.
+
+    Compared on hosts through `domain_of`, so one spelling of a domain decides
+    it -- the rule `58b4107` applied to the tables and `domain_of` states. A
+    subdomain counts: `shop.example.com` is the site's own infrastructure, and a
+    leading dot is what separates it from `notexample.com`.
+    """
+    host = _host(url)
+    base = _host(site)
+    if not host or not base:
+        return False
+    return host == base or host.endswith("." + base)
+
+
+def _host(value: str) -> str:
+    """The comparable host of a URL **or** of a bare hostname.
+
+    `domain_of` runs `urlparse`, which puts a scheme-less string in `path` and
+    leaves `netloc` empty -- so a bare host like `ucp.dev`, which is exactly what
+    AGT-009's trusted set is built from, compared as "". Callers hold both
+    shapes and neither is wrong, so the normalisation belongs here rather than at
+    four call sites that would each have to remember.
+    """
+    text = (value or "").strip()
+    if not text:
+        return ""
+    return domain_of(text if "//" in text else f"//{text}")
+
+
+def unquoted(summary: str) -> str:
+    """A site summary without a blockquote marker it arrived carrying.
+
+    Lives here rather than in `render` because three artifacts now consume the
+    stored summary and only one of them was stripping the marker. The llms.txt
+    renderer supplies its own `>`, so it removed any leading one and shipped a
+    clean file; `okf` wrote the raw value into YAML frontmatter and `ai_info`
+    into a `<meta name="description">`, so both published a literal `>` on a
+    client's domain -- measured on redspot, where the model returned its blurb
+    pre-quoted and the summary has been stored that way ever since.
+
+    Every leading marker is removed, not just one: `>>` and `> > ` are both a
+    person or a model saying "this is the quote", twice.
+    """
+    text = (summary or "").strip()
+    while text.startswith(">"):
+        text = text[1:].lstrip()
+    return text
+
+
 def safe_int(val: object) -> int:
     try:
         return int(float(str(val).strip()))
@@ -96,7 +160,26 @@ def description_from_url(url: str) -> str:
 
 
 def domain_of(url: str) -> str:
-    return urlparse(url).netloc.replace("www.", "")
+    """The host, lowercased, with one leading `www.` removed.
+
+    Deliberately identical to `app.db.repo.domain_of`, and kept separate only
+    because `app/core/` holds no database import. The two are the same rule and
+    have to stay the same rule: this one names the site in the rendered file,
+    that one keys every table, and a client reading `WWW.Example.com` at the top
+    of their `llms.txt` while the app files them under `example.com` is one
+    disagreement with two visible halves.
+
+    Two corrections against the original one-liner, both of which the repo copy
+    already had:
+
+    * **Lowercase first.** Hostnames are case-insensitive, and `removeprefix` is
+      not, so `WWW.REDSPOT.COM.AU` kept its prefix and became a third spelling of
+      a domain the tables were already splitting two ways.
+    * **`removeprefix`, not `replace`.** `replace` strips the substring wherever
+      it occurs, so a host that contains `www.` after the first label loses it
+      from the middle and resolves to a domain that is not the client's.
+    """
+    return urlparse(url).netloc.lower().removeprefix("www.")
 
 
 def estimate_tokens(text: str) -> int:

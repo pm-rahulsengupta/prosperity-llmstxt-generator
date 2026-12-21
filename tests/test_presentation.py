@@ -163,13 +163,31 @@ def test_no_template_derives_a_pill_class_inline():
 
     Every inline `{% if state == 'live' %}ok{% elif ... %}` was a place the
     mapping could drift, and two of them had already drifted from each other.
+
+    This matched `pill \\{%\\s*if\\s+\\w+\\.state` and therefore caught **none** of
+    the four derivations that were live when it was written: two keyed on
+    `report.capped_by`, one on `r.item.priority.value`, one on a bare `state`.
+    The test passed for weeks while the vocabulary drifted exactly as predicted --
+    `bad` came to carry both "not published" and "Must", and `wait`, which is not
+    in `Tone` at all, carried both "Should" and "has findings".
+
+    So it now matches the shape of the defect rather than one spelling of it: a
+    `class` attribute that opens with `pill` and contains a Jinja conditional,
+    whatever that conditional tests and whichever delimiter it uses. Both are
+    needed -- `delivery.html` derived its colour with the *expression* form,
+    `{{ 'ok' if delivery.sendable else 'bad' }}`, which a `{%`-only pattern walks
+    past just as readily.
+
+    A conditional *around* a whole pill (`{% if counts.live %}<span class="pill
+    ok">`) is not the defect: the colour there is a literal, decided once.
     """
+    inline_pill = re.compile(r'class="pill[^"]*\{[{%][^"]*\bif\b', re.S)
+
     offenders = []
     for path in (ROOT / "templates").rglob("*.html"):
         if "client/" in path.as_posix():
             continue  # the client report has its own vocabulary, tested separately
-        text = path.read_text(encoding="utf-8")
-        if re.search(r"pill \{%\s*if\s+\w+\.state", text):
+        if inline_pill.search(path.read_text(encoding="utf-8")):
             offenders.append(path.name)
 
     assert offenders == [], f"pill colour derived inline in: {offenders}"
@@ -191,9 +209,26 @@ def test_a_wide_template_scrolls_inside_its_own_container():
 
 
 def test_the_template_body_is_wrapped_in_it():
+    """The `pre` sits inside the scroll container, and the container takes focus.
+
+    Asserted on the relationship rather than on the two elements being adjacent
+    in the source. The literal form of this test was `'doc-scroll"><pre class=
+    "doc template"' in markup`, which passed only while nothing was ever added
+    to the opening tag -- so adding the `tabindex` that makes the region
+    keyboard-scrollable broke a test about overflow.
+    """
     markup = (ROOT / "templates" / "partials" / "component.html").read_text(encoding="utf-8")
 
-    assert 'doc-scroll"><pre class="doc template"' in markup
+    opening = re.search(r'<div class="doc-scroll"[^>]*>', markup)
+    assert opening is not None, "the scroll container is gone"
+
+    after = markup[opening.end() :]
+    assert after.lstrip().startswith('<pre class="doc template"'), (
+        "the template body is no longer the first thing inside the scroll container"
+    )
+    assert 'tabindex="0"' in opening.group(0), (
+        "the scroll container cannot take focus, so it cannot be scrolled by keyboard"
+    )
 
 
 # -- the vanishing score --------------------------------------------------------------
@@ -286,3 +321,181 @@ def test_the_sidebar_emits_no_duplicate_ids():
     repeated = [value for value, count in Counter(ids).items() if count > 1]
 
     assert repeated == [], f"duplicate ids: {repeated}"
+
+
+# -- the four looks that were being derived in templates ------------------------------
+
+
+def test_a_must_is_the_only_priority_that_wears_a_colour():
+    """`Must` takes BAD for the reason BAD exists: someone has to act.
+
+    The collision was never `Must`; it was `Should` reaching for `wait`, which is
+    not in `Tone` at all and was simultaneously carrying "has findings" two
+    templates away.
+    """
+    from app.core.components import Priority
+    from app.core.presentation import Tone, priority_look
+
+    assert priority_look(Priority.MUST).tone is Tone.BAD
+    assert priority_look(Priority.SHOULD).tone is Tone.QUIET
+    assert priority_look(Priority.OPTIONAL).tone is Tone.QUIET
+    assert priority_look(Priority.MUST).headline == "Must"
+
+
+def test_a_file_with_findings_and_no_errors_is_neither_red_nor_green():
+    """The middle outcome is why this is a function rather than a ternary.
+
+    Red tells an operator to fix something that does not block a send; green
+    hides that the report has findings at all.
+    """
+
+    class _Report:
+        def __init__(self, capped_by="", failures=()):
+            self.capped_by = capped_by
+            self.failures = list(failures)
+
+    from app.core.presentation import Tone, score_look
+
+    assert score_look(_Report(capped_by="error", failures=["x"])).tone is Tone.BAD
+    assert score_look(_Report(failures=["x"])).tone is Tone.QUIET
+    assert score_look(_Report()).tone is Tone.GOOD
+
+
+def test_an_expired_share_link_is_not_a_fault():
+    """It did exactly what it was minted to do, so it does not wear red."""
+    from app.core.presentation import Tone, share_look
+
+    assert share_look("live").tone is Tone.GOOD
+    assert share_look("expired").tone is Tone.QUIET
+    assert share_look("revoked").tone is Tone.QUIET
+    assert share_look("something-new").tone is Tone.BUSY, "an unknown state is not a pass"
+
+
+def test_a_handover_with_a_defect_is_not_ready_to_send():
+    from app.core.presentation import Tone, delivery_look
+
+    class _Delivery:
+        def __init__(self, sendable):
+            self.sendable = sendable
+
+    assert delivery_look(_Delivery(True)).tone is Tone.GOOD
+    assert delivery_look(_Delivery(False)).tone is Tone.BAD
+
+
+def test_every_look_returns_a_class_the_stylesheet_defines():
+    """A `Look` whose tone has no rule renders as an unstyled span.
+
+    `.pill.quiet` is deliberately declared even though bare `.pill` is already
+    that, so QUIET is included here rather than special-cased.
+    """
+    from app.core.presentation import Tone
+
+    css = (ROOT / "static" / "css" / "main.css").read_text(encoding="utf-8")
+
+    for tone in Tone:
+        if tone is Tone.QUIET:
+            continue
+        assert f".pill.{tone.value}" in css, f"no rule for .pill.{tone.value}"
+
+
+# -- a score that carries its sample ----------------------------------------------
+
+
+def _report(*findings, rules=None):
+    from app.core.rules.registry import score_report
+
+    return score_report(findings, rules or {})
+
+
+def test_a_score_reports_how_much_of_the_rubric_ran():
+    """The Checker's methodology names the rule this implements: "A score always
+    carries its sample ... 71% at full coverage and 71% at half coverage are
+    different findings, and a bare number hides which one you are looking at."
+
+    Measured on redspot: 79/100 over 26 of 31 rules, because five IDX rules skip
+    for want of a profile and network results that no caller passes.
+    """
+    from app.core.rules.registry import (
+        Category,
+        Finding,
+        Outcome,
+        Rule,
+        Severity,
+        score_report,
+    )
+
+    rules = {
+        rid: Rule(rid, rid, Category.INDEX, Severity.ERROR, lambda c: None, "")
+        for rid in ("A", "B", "C", "D")
+    }
+    findings = [
+        Finding("A", Outcome.PASS),
+        Finding("B", Outcome.PASS),
+        Finding("C", Outcome.SKIPPED, reason="no profile"),
+        Finding("D", Outcome.SKIPPED, reason="no network"),
+    ]
+
+    report = score_report(findings, rules)
+
+    assert report.score == 100, "what ran, passed"
+    assert report.coverage == 50, "and only half of it ran"
+    assert report.fully_covered is False
+
+
+def test_capped_by_is_empty_when_no_cap_bound():
+    """It was set whenever a rule of that severity failed, so a report scoring 30
+    on its own merits claimed a cap had held it down."""
+    from app.core.rules.registry import (
+        Category,
+        Finding,
+        Outcome,
+        Rule,
+        Severity,
+        score_report,
+    )
+
+    rules = {
+        "E": Rule("E", "E", Category.INDEX, Severity.ERROR, lambda c: None, ""),
+        **{
+            rid: Rule(rid, rid, Category.INDEX, Severity.INFO, lambda c: None, "")
+            for rid in ("F", "G", "H", "I", "J", "K", "L")
+        },
+    }
+    # One error failing, and enough infos also failing to put the raw score below
+    # the cap on its own.
+    findings = [Finding("E", Outcome.FAIL)] + [
+        Finding(rid, Outcome.FAIL) for rid in ("F", "G", "H", "I", "J", "K", "L")
+    ]
+
+    report = score_report(findings, rules)
+
+    assert report.score <= 49
+    assert report.capped_by == "", "nothing was capped; the score was already lower"
+
+
+def test_a_rule_that_raises_is_reported_rather_than_quietly_raising_the_score():
+    """`Rule.run` turns any exception into a SKIPPED, which leaves the
+    denominator -- so a broken rule inflates the score, and the inflation is
+    largest exactly when something is most wrong."""
+    from app.core.rules.registry import Category, Rule, RuleContext, Severity, score_report
+
+    def explodes(ctx):
+        raise ValueError("boom")
+
+    rules = {"X": Rule("X", "X", Category.INDEX, Severity.ERROR, explodes, "")}
+    report = score_report([rules["X"].run(RuleContext())], rules)
+
+    assert report.crashed == ["X"]
+    assert report.coverage == 0
+
+
+def test_a_finding_with_no_rule_in_the_set_is_surfaced():
+    """It vanished from the numerator, the denominator and the skip list -- so it
+    was invisible in a report that lists everything else."""
+    from app.core.rules.registry import Category, Finding, Outcome, Rule, Severity, score_report
+
+    rules = {"A": Rule("A", "A", Category.INDEX, Severity.ERROR, lambda c: None, "")}
+
+    report = score_report([Finding("A", Outcome.PASS), Finding("ZZZ", Outcome.FAIL)], rules)
+
+    assert report.unknown == ["ZZZ"]

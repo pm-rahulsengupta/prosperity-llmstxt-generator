@@ -227,7 +227,7 @@ def test_the_crawl_stage_applies_both_rules():
 
     from app.jobs import tasks
 
-    source = inspect.getsource(tasks.generate_task)
+    source = inspect.getsource(tasks._generate)
 
     assert "split_disallowed" in source, "the Disallow list is parsed and ignored again"
     assert "Politeness.from_robots" in source, "the Crawl-delay is parsed and ignored again"
@@ -239,7 +239,7 @@ def test_the_operator_is_told_what_the_delay_will_cost():
 
     from app.jobs import tasks
 
-    source = inspect.getsource(tasks.generate_task)
+    source = inspect.getsource(tasks._generate)
 
     assert "estimate_seconds" in source
     assert "record_event" in source

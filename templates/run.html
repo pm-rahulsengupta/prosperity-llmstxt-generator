@@ -20,6 +20,10 @@
         <div class="stat"><div class="k">Size tier</div><div class="v">{{ run.size_tier }}</div></div>
         <div class="stat"><div class="k">Page cap</div><div class="v">{{ run.max_pages or '—' }}</div></div>
         <div class="stat"><div class="k">Plan</div><div class="v">{{ run.plan_source }}</div></div>
+        {# Shown because nothing else on this page says it, and re-runs copy it:
+           without it there is no way to tell before approving whether this run
+           will produce an llms-full.txt. #}
+        <div class="stat"><div class="k">llms-full.txt</div><div class="v">{{ 'yes' if run.generate_full else 'no' }}</div></div>
     </div>
     {% if run.size_warnings %}
     <ul class="notes">
@@ -112,7 +116,14 @@
         {% endfor %}
     </ul>
     {% endif %}
-    <pre class="output">{{ run.llmstxt }}</pre>
+    {# `tabindex="0"` is what makes this reachable at all. `pre.output` is
+       `max-height: 32rem; overflow: auto`, and a scroll container that cannot
+       take focus cannot be scrolled from the keyboard -- measured on a redspot
+       run, 512px of a 12,727px region, so 96% of the file this page exists to
+       show was unreachable without a mouse. The role and the name are what stop
+       it being announced as an unlabelled scrollable box once it is focusable. #}
+    <pre class="output" tabindex="0" role="region"
+         aria-label="Generated llms.txt for {{ run.domain }}">{{ run.llmstxt }}</pre>
 </div>
 
 <div class="panel" id="chat"
@@ -202,6 +213,16 @@
     <h3>Run actions</h3>
 
     <div class="actions">
+        {% if run.status == 'pending' %}
+        <form method="post" action="/runs/{{ run.id }}/start">
+            <button type="submit">Start this run</button>
+            <span class="hint">
+                This run was created but never queued &mdash; answering the brief is what
+                normally starts it. Runs this row rather than cloning it, so the id above
+                is the one that works. It stops at the review gate like any other run.
+            </span>
+        </form>
+        {% else %}
         <form method="post" action="/runs/{{ run.id }}/rerun">
             <button type="submit">Re-run from the start</button>
             <span class="hint">
@@ -209,6 +230,7 @@
                 two can be compared. It stops at the review gate like any other run.
             </span>
         </form>
+        {% endif %}
 
         {% if not status.is_terminal %}
         <form method="post" action="/runs/{{ run.id }}/cancel">

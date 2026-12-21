@@ -28,8 +28,14 @@ import json
 import re
 
 from app.core.rules.registry import Category, Rule, Severity, fail, ok, skip
+from app.core.text import same_site
 
-LINK_LINE = re.compile(r"^\s+Link:\s*(.+?)\s*$", re.M)
+# `\s*`, not `\s+`. Cloudflare indents its header lines, but a hand-edited or
+# non-Cloudflare `_headers` puts them at column 0 -- and those were invisible to
+# every HDR rule, so a file advertising four surfaces that were never generated
+# scored 100: HDR-002 skipped for "no Link headers in this file" and HDR-001,
+# 003 and 004 all passed vacuously.
+LINK_LINE = re.compile(r"^[ 	]*Link:\s*(.+?)\s*$", re.M | re.I)
 LINK_TARGET = re.compile(r"<([^>]+)>")
 LINK_REL = re.compile(r'rel\s*=\s*"([^"]+)"')
 LINK_TYPE = re.compile(r'type\s*=\s*"([^"]+)"')
@@ -101,6 +107,23 @@ def _advertises_only_what_exists(ctx: DeliveryContext):
         artifact = known.get(path)
         if artifact is not None and artifact not in ctx.artifacts:
             missing.append(f"{path} is advertised and was not generated")
+            continue
+        # The markdown alternate cannot be matched by path: it names a page's
+        # own twin, so the path differs per rule. What it asserts is that the
+        # `md/` directory exists, and that is what has to be checked -- without
+        # this branch a `_headers` advertising markdown for a site that has none
+        # scored 100, which is the exact failure this rule was written for.
+        rel = LINK_REL.search(link)
+        kind = LINK_TYPE.search(link)
+        if (
+            artifact is None
+            and rel is not None
+            and "alternate" in rel.group(1).split()
+            and kind is not None
+            and kind.group(1).strip() == "text/markdown"
+            and "md/" not in ctx.artifacts
+        ):
+            missing.append(f"{path} is advertised as markdown and no md/ was generated")
 
     if not missing:
         return ok("HDR-001", "every advertised surface was generated")
@@ -177,13 +200,15 @@ def _paths_are_root_relative(ctx: DeliveryContext):
     external OpenAPI document is legitimate.
     """
     external: list[str] = []
-    host = ctx.site_url.split("//")[-1].strip("/").lower()
+    # `same_site`, not `host not in value`. Substring containment passed
+    # `https://example.com.attacker.net/x` as this site's own, and refused every
+    # genuine same-site URL on a client filed with a `www.` prefix.
     for link in _links(ctx.text):
         target = LINK_TARGET.search(link)
         if target is None:
             continue
         value = target.group(1)
-        if value.startswith(("http://", "https://")) and (not host or host not in value.lower()):
+        if value.startswith(("http://", "https://")) and not same_site(value, ctx.site_url):
             external.append(value)
 
     if not external:
@@ -248,8 +273,9 @@ def _entries_trace_to_a_probe(ctx: DeliveryContext):
 
     entries = document.get("entries") or []
     urls = [e.get("url", "") for e in entries if isinstance(e, dict)]
-    host = ctx.site_url.split("//")[-1].strip("/").lower()
-    foreign = [u for u in urls if u and host and host not in u.lower()]
+    # Searched the whole URL, so `https://evil.example/?ref=example.com` passed
+    # on a file whose failure message is "Software will connect to it."
+    foreign = [u for u in urls if u and not same_site(u, ctx.site_url)]
 
     if not foreign:
         return ok("CAT-001", f"{len(urls)} entr(y/ies), all on this site")

@@ -62,12 +62,74 @@
         </div>
     </div>
 
+    {# The rubric, broken out.
+
+       `pillar_scores` has arrived on every audit since the integration was
+       written and was read by nothing, so this panel showed one number. An
+       overall 61 cannot tell an operator whether the site is strong where we can
+       help and weak where we cannot, or the reverse -- and those are opposite
+       conversations to have with a client.
+
+       The weight column is why the breakdown is worth showing: on glassons.com
+       a 34 on JS Rendering costs more than a 2 on Entity & Authority, and only
+       the weights say so. The rows a file of ours can move are marked rather
+       than left to be inferred -- and Machine Readability is the interesting
+       one, because the Checker currently scores it as unmeasured and `md/`
+       answers it directly. #}
+    {% if audit.pillar_scores %}
+    <h3>Where the score comes from</h3>
+    <p class="hint">
+        The Checker's own rubric, as it scored this audit.
+        {% if audit.generated_weight is not none %}
+        We can produce a file for about {{ audit.generated_weight }}% of it; the
+        rest is developer work, listed below in the Checker's own words.
+        {% else %}
+        {# A share of a rubric we cannot weigh is a number with no meaning. #}
+        We hold no weights for rubric v{{ audit.rubric_version or "?" }}, so the
+        scores are shown without them rather than against weights from a
+        different version.
+        {% endif %}
+    </p>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="Checker rubric by pillar">
+        <table>
+            <thead>
+                <tr>
+                    <th scope="col">Pillar</th>
+                    <th scope="col" class="num">Weight</th>
+                    <th scope="col" class="num">Their score</th>
+                    <th scope="col">Who fixes it</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for pillar in audit.pillars() %}
+                <tr>
+                    <th scope="row">{{ pillar.label }}</th>
+                    <td class="num">
+                        {% if pillar.weight is not none %}{{ pillar.weight }}%
+                        {% else %}<span class="muted">&mdash;</span>{% endif %}
+                    </td>
+                    <td class="num">
+                        {# Not scored is not zero. Same rule as the nav's gap badge. #}
+                        {% if pillar.measured %}{{ pillar.score }}
+                        {% else %}<span class="muted">not scored</span>{% endif %}
+                    </td>
+                    <td>
+                        {% if pillar.generated %}<span class="pill ok">We generate this</span>
+                        {% else %}<span class="muted">Developer</span>{% endif %}
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% endif %}
+
     {% if audit.findings %}
     {# The split is the point of this panel. The Checker's rubric is far wider
-       than anything this tool can generate: Schema, JS rendering, interactivity
-       and citability are 65% of its weighted score and none of them is a file
-       we produce. Showing the two groups apart is what stops the tool implying
-       it can fix everything it can see. #}
+       than anything this tool can generate -- under v5, roughly four fifths of
+       the weighted score is rendering, schema, semantics and content, none of
+       which is a file we produce. Showing the two groups apart is what stops
+       the tool implying it can fix everything it can see. #}
     <h3>What we can generate for you</h3>
     {% if audit.actionable %}
     <ul class="notes">

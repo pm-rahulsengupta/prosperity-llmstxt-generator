@@ -50,7 +50,7 @@ def test_an_imported_run_skips_the_crawl_stage():
 
     from app.jobs import tasks
 
-    source = inspect.getsource(tasks.generate_task)
+    source = inspect.getsource(tasks._generate)
     branch = source.split("if source == SOURCE_IMPORT:")[1].split("else:")[0]
 
     assert "fetch_many" not in branch, "an import must never fetch"

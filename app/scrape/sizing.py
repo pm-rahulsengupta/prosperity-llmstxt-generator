@@ -86,8 +86,13 @@ class CountFailure(StrEnum):
     OUT_OF_CREDITS = "out_of_credits"
     RATE_LIMITED = "rate_limited"
     NO_RESULTS = "no_results"
+    NOT_AN_ESTIMATE = "not_an_estimate"
     API_ERROR = "api_error"
     TRANSPORT = "transport_error"
+    #: The check is switched off because the question no longer has an answer.
+    #: Distinct from `NOT_AN_ESTIMATE`, which is what one paid call reports after
+    #: discovering the same thing: this one costs nothing to say.
+    RETIRED = "retired"
 
 
 # DataForSEO reports task-level refusals in `tasks[0].status_code`, while the
@@ -115,6 +120,14 @@ HTTP_STATUS_REASONS: dict[int, CountFailure] = {
 # What to tell a human. These are read off the run page by someone deciding what to
 # do next, so each one names the fix rather than the symptom.
 FAILURE_MESSAGES: dict[CountFailure, str] = {
+    CountFailure.RETIRED: (
+        "No indexed-page count: Google no longer returns one for a `site:` query. "
+        "Measured against every domain tried, the figure comes back as the size of "
+        "the results page rather than of the index (25, 25, 26 for amazon.com, "
+        "nytimes.com and reddit.com). The check is off because it costs a SERP call "
+        "to rediscover that; the sitemap is the size signal. Set "
+        "SIZE_CHECK_ENABLED=true to turn it back on if the figure returns."
+    ),
     CountFailure.NO_CREDENTIALS: (
         "No indexed-page count: DataForSEO credentials are not configured, so the "
         "sitemap is the only size signal."
@@ -139,6 +152,11 @@ FAILURE_MESSAGES: dict[CountFailure, str] = {
     CountFailure.NO_RESULTS: (
         "No indexed-page count: Google returned no results for a `site:` query on "
         "this domain, which usually means it is not indexed at all."
+    ),
+    CountFailure.NOT_AN_ESTIMATE: (
+        "No indexed-page count: Google no longer publishes a result estimate for "
+        "`site:` queries, so the figure returned describes page one of the SERP and "
+        "not the index. The sitemap is the only size signal for this run."
     ),
     CountFailure.API_ERROR: ("No indexed-page count: DataForSEO returned an error for this query."),
     CountFailure.TRANSPORT: (
@@ -168,6 +186,13 @@ class IndexedCount:
     def explain(self) -> str:
         message = FAILURE_MESSAGES.get(self.reason, FAILURE_MESSAGES[CountFailure.API_ERROR])
         return f"{message} ({self.detail})" if self.detail else message
+
+
+#: Below this, a `site:` result count is treated as the SERP page rather than an
+#: index estimate. Set just above the largest artefact observed (26, reddit.com) and
+#: below the smallest count that would change a planning decision: every tier
+#: threshold starts at 100, so no credible estimate is lost by discarding one here.
+SMALLEST_CREDIBLE_ESTIMATE = 30
 
 
 # Buckets, by the larger of the two counts. The numbers are crawl-cost thresholds,
@@ -371,6 +396,41 @@ async def indexed_page_count(
     return result
 
 
+def _organic_items(result: dict) -> int:
+    """How many organic results this SERP actually returned."""
+    return sum(1 for item in (result.get("items") or []) if item.get("type") == "organic")
+
+
+def _describes_only_page_one(count: int, result: dict) -> bool:
+    """True when `se_results_count` is the SERP page, not an estimate of the index.
+
+    Google has stopped putting an "About N results" line on `site:` queries, and
+    DataForSEO passes through what is there. What arrives now tracks page one:
+    measured on 2026-09-09, `site:amazon.com` and `site:nytimes.com` both returned
+    25, `site:github.com` and `site:wikipedia.org` both returned 10, and raising
+    `depth` from 10 to 100 moved none of them. Those four sites do not share an
+    index size; the field is no longer reporting one.
+
+    Read as a count it was catastrophic rather than merely useless, because it is
+    small: `assess` compares it against the sitemap and warns that "most of what is
+    published is not being kept ... cap the crawl and lean on the exclude rules" for
+    every site with more than fifty pages. redspot.com.au carried that warning into
+    its review gate on a figure of 10.
+
+    The test is the SERP's own shape rather than a magic floor. An estimate of the
+    whole index cannot be smaller than the results already on the page in front of
+    it, so a count at or below that is not an estimate. `SMALLEST_CREDIBLE_ESTIMATE`
+    covers the gap above it -- 25 with ten results shown is arithmetically possible
+    and, for a `site:` query, is the observed artefact.
+
+    A genuinely tiny site loses its count and falls back to the sitemap, which is
+    the number it would have planned against anyway. Reporting nothing is the
+    conservative direction: `best_count` takes the larger of the two, so a missing
+    count cannot shrink a crawl, and the reason is recorded rather than implied.
+    """
+    return count <= max(_organic_items(result), SMALLEST_CREDIBLE_ESTIMATE)
+
+
 def parse_results_count(body: dict) -> IndexedCount:
     """Read a DataForSEO SERP response, including the reason it did not answer.
 
@@ -381,8 +441,14 @@ def parse_results_count(body: dict) -> IndexedCount:
     for task in body.get("tasks") or []:
         for result in task.get("result") or []:
             count = result.get("se_results_count")
-            if isinstance(count, int) and count >= 0:
-                return IndexedCount(count=count, reason=CountFailure.OK)
+            if not isinstance(count, int) or count < 0:
+                continue
+            if _describes_only_page_one(count, result):
+                return IndexedCount(
+                    reason=CountFailure.NOT_AN_ESTIMATE,
+                    detail=f"se_results_count={count} over {_organic_items(result)} organic results",
+                )
+            return IndexedCount(count=count, reason=CountFailure.OK)
 
     for task in body.get("tasks") or []:
         status = task.get("status_code")

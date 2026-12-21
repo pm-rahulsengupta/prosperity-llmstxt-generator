@@ -6,7 +6,7 @@
    is the same one shown here. #}
 <div class="spread">
     <h2>Refine agents.md</h2>
-    <span class="pill {% if report.capped_by == 'error' %}bad{% elif report.failures %}wait{% else %}ok{% endif %}">
+    <span class="{{ score_look(report).css }}">
         {{ report.score }}/100
     </span>
 </div>
@@ -91,4 +91,6 @@
     </span>
 </div>
 
-<pre class="output">{{ rendered }}</pre>
+{# Focusable for the same reason as the run page's output block: a scroll
+   container that cannot take focus cannot be scrolled from the keyboard. #}
+<pre class="output" tabindex="0" role="region" aria-label="Generated agents.md">{{ rendered }}</pre>

@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 from app.core.rules.registry import Category, Rule, Severity, fail, ok, skip
+from app.core.text import domain_of, same_site
 
 # Contact details a merchant would not want handed to every agent that reads the
 # file. Shopify's own documentation warns against emitting these, and the warning
@@ -52,7 +53,11 @@ TRANSACTION_WORDS = (
     "submit payment",
 )
 
-URL_IN_TEXT = re.compile(r"https?://[^\s<>\")\]`]+")
+# Trailing sentence punctuation is not part of the URL. Without stripping it,
+# "See https://redspot.com.au/contact." yielded a URL ending in a full stop,
+# which is in no probe's verified set -- so AGT-004 failed, the score capped at
+# 49, and every refine turn was refused for a file that names only real pages.
+URL_IN_TEXT = re.compile(r"https?://[^\s<>\")\]`]*[^\s<>\")\]`.,;:!?]")
 
 SECTION_HEADING = re.compile(r"^##\s+(.*)$", re.M)
 
@@ -268,12 +273,12 @@ def _same_origin(ctx: AgentsContext):
     # on the site's own authority. Shopify's profile names `*.myshopify.com`, so
     # without this the rule fires on every correctly configured store -- flagging
     # the platform's canonical endpoint as a possible hijack.
-    trusted = {host, "ucp.dev"} | {urlparse(u).netloc.lower() for u in ctx.verified_urls if u}
-    offsite = [
-        u
-        for u in _urls(_body(ctx))
-        if not any(t and t in urlparse(u).netloc.lower() for t in trusted)
-    ]
+    trusted = {host, "ucp.dev"} | {domain_of(u) for u in ctx.verified_urls if u}
+    # `same_site`, not substring containment. `"redspot.com.au" in
+    # "redspot.com.au.attacker.net"` is True, so this rule -- which exists
+    # because "a file quietly directing agents elsewhere is how a hijack looks"
+    # -- passed the hijack.
+    offsite = [u for u in _urls(_body(ctx)) if not any(t and same_site(u, t) for t in trusted)]
     if not offsite:
         return ok("AGT-009")
     return fail(
@@ -323,7 +328,11 @@ def _dated(ctx: AgentsContext):
 
     A file with no date gives a reader no way to judge how stale its claims are.
     """
-    if re.search(r"\b20\d{2}-\d{2}-\d{2}\b", _body(ctx)):
+    # `(?!\d)` rather than a trailing `\b`: there is no word boundary between the
+    # `9` and the `T` of `2026-09-09T00:00:00+00:00`, so a file dated with an ISO
+    # timestamp was reported as having no date at all. The same bug was fixed in
+    # `artifact_rules._DATE` this morning and this second copy was missed.
+    if re.search(r"\b20\d{2}-\d{2}-\d{2}(?!\d)", _body(ctx)):
         return ok("AGT-012")
     return fail("AGT-012", "No generation date, so a reader cannot tell how current this is.")
 

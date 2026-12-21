@@ -19,6 +19,7 @@ from __future__ import annotations
 import re
 from urllib.parse import urlparse
 
+from app.core.copyrules import locale_conflicts, opens_with_banned, superlatives_in
 from app.core.rules.document import ANY_MD_LINK, IndexDoc
 from app.core.rules.registry import Category, Rule, RuleContext, Severity, fail, ok, skip
 
@@ -46,24 +47,6 @@ DEFAULT_BANNED_SUPERLATIVES = (
     "cutting-edge",
     "proven",
     "expert",
-)
-# Curated pairs, not an -ize/-ise regex: the general pattern counts "enterprise",
-# "expertise", "advise" and "size", and reports nonsense.
-LOCALE_PAIRS = (
-    ("optimize", "optimise"),
-    ("analyze", "analyse"),
-    ("organize", "organise"),
-    ("recognize", "recognise"),
-    ("prioritize", "prioritise"),
-    ("specialize", "specialise"),
-    ("customize", "customise"),
-    ("maximize", "maximise"),
-    ("color", "colour"),
-    ("center", "centre"),
-    ("catalog", "catalogue"),
-    ("license", "licence"),
-    ("behavior", "behaviour"),
-    ("favorite", "favourite"),
 )
 IDENTITY_PATTERNS = (
     "/about",
@@ -338,13 +321,23 @@ def idx_012(ctx):
 
 
 def idx_013(ctx):
+    """Delegated to `copyrules.superlatives_in`, which the generator also uses.
+
+    This rule kept its own copy of the pattern and the two drifted. The generator
+    learned that "Top End" is the northern third of the Northern Territory and
+    this did not, so a file the generator considered clean was refused here over a
+    location page redspot.com.au actually has.
+
+    One implementation is the fix. Two checks of the same thing that disagree are
+    worse than either alone, because the operator is told to correct something the
+    generator will not stop producing.
+    """
     doc = _doc(ctx)
     banned = _superlatives(ctx)
-    pattern = re.compile(r"\b(" + "|".join(re.escape(w) for w in banned) + r")\b", re.I)
     hits = [
-        f"{m.group(0)} — {link.description[:70]}"
+        f"{word} — {link.description[:70]}"
         for link in doc.links
-        for m in pattern.finditer(link.description)
+        for word in superlatives_in(link.description, banned)
     ]
     if hits:
         return fail(
@@ -360,10 +353,14 @@ def idx_013(ctx):
 def idx_014(ctx):
     doc = _doc(ctx)
     banned = _openers(ctx)
+    # Delegates rather than reimplementing. `startswith` on a bare stem flagged
+    # "Discovery Bay depot hours" and "Learning resources for apprentices" as
+    # calls to action. This was the third copy of a rule about the same words,
+    # and two copies is how IDX-013 and IDX-015 drifted apart.
     hits = [
         f"{link.description[:70]}"
         for link in doc.links
-        if link.description.strip().lower().startswith(banned)
+        if opens_with_banned(link.description, banned)
     ]
     if hits:
         return fail(
@@ -377,14 +374,19 @@ def idx_014(ctx):
 
 
 def idx_015(ctx):
+    """Delegated to `copyrules.locale_conflicts`, which the generator also uses.
+
+    The copy that lived here matched `\\bprogram` with no closing boundary, so
+    every "programme" counted as both spellings and a document written
+    consistently in British English reported a conflict with itself. The shared
+    function has anchored both ends since it was written.
+
+    This module also kept a second `LOCALE_PAIRS` of its own, three files from the
+    first, free to drift from it in either direction. Now there is one list and
+    one comparison.
+    """
     doc = _doc(ctx)
-    body = doc.text.lower()
-    mixed = []
-    for american, british in LOCALE_PAIRS:
-        a = len(re.findall(rf"\b{american}", body))
-        b = len(re.findall(rf"\b{british}", body))
-        if a and b:
-            mixed.append(f"{american} x{a} / {british} x{b}")
+    mixed = locale_conflicts(doc.text)
     if mixed:
         return fail(
             "IDX-015",
@@ -420,6 +422,30 @@ def idx_016(ctx):
     return ok("IDX-016")
 
 
+def _is_identity_path(url: str, patterns: tuple[str, ...]) -> bool:
+    """Whether a URL is one of the site's own identity pages.
+
+    Matched on the **first path segment**, which is where identity pages live:
+    `/about`, `/contact-us`, `/case-studies/acme`. Two false positives came from
+    not doing that, on a rule severe enough to cap the score at 49.
+
+    * `p in url` searched the whole URL including the scheme's `//`, so
+      `https://about.example.com/pricing` contained `/about` and every host
+      beginning with an identity word was flagged.
+    * Searching the whole path flagged `/locations/portfolio-drive`, which is a
+      street name inside a location page.
+
+    Prefix matching within that first segment is kept deliberately:
+    `/case-stud` has to reach both `case-study` and `case-studies`, and
+    `/contact` has to reach `contact-us`.
+    """
+    path = (urlparse(url).path or "/").lower().strip("/")
+    if not path:
+        return False
+    first = path.split("/", 1)[0]
+    return any(first.startswith(p.lstrip("/")) for p in patterns)
+
+
 def idx_017(ctx):
     doc = _doc(ctx)
     patterns = tuple(ctx.profile.identity_patterns) or IDENTITY_PATTERNS
@@ -427,7 +453,11 @@ def idx_017(ctx):
     if optional is None:
         return ok("IDX-017", "no Optional section")
 
-    stranded = [link.url for link in optional.links if any(p in link.url.lower() for p in patterns)]
+    # Matched against the URL's *path*, not the whole URL. `//about.example.com`
+    # contains `/about` because of the scheme's own double slash, so IDX-017 --
+    # an ERROR that caps the score at 49 -- fired on any host beginning with an
+    # identity word, and on `/locations/portfolio-drive`.
+    stranded = [link.url for link in optional.links if _is_identity_path(link.url, patterns)]
     if stranded:
         return fail(
             "IDX-017",

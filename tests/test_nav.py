@@ -255,7 +255,8 @@ def test_the_sidebar_does_not_break_existing_pages(template):
             metrics={},
             imported=None,
             import_notes=None,
-            gsc_enabled=False,
+            gsc_credential_configured=False,
+            gsc_direct_read=False,
             suggested=[],
             reasoning="",
             llm_used=False,
@@ -335,6 +336,10 @@ def _render_context(**extra) -> dict:
         "is_stale": False,
         "label": "",
         "reports": {},
+        # Empty rather than populated: the default rendering of a component is
+        # the single-file one, and the directory tests build their own set.
+        "file_sets": {},
+        "list_cap": 500,
         "refinable": False,
         "judged": __import__("app.core.evidence", fromlist=["JUDGED_BY"]).JUDGED_BY,
         "share_enabled": True,
@@ -392,6 +397,9 @@ def _render_context(**extra) -> dict:
             audits=0,
             config=0,
         ),
+        # None is a real value here, not a stub: the handover renders before any
+        # run has produced a bundle, and the section is absent rather than empty.
+        "delivery": None,
         **extra,
     }
     return context
@@ -547,6 +555,9 @@ def _overview_context(**extra):
         "dev_count": len(status.for_developer()),
         "bundle": None,
         "rendered": "",
+        # None is a real value here, not a stub: the handover renders before any
+        # run has produced a bundle, and the section is absent rather than empty.
+        "delivery": None,
         **extra,
     }
     return context

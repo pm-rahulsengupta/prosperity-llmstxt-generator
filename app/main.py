@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import logging
 import mimetypes
 import re
@@ -58,6 +59,7 @@ from app.core.agents_doc import (
 from app.core.agents_render import render_agents_liquid, render_agents_md
 from app.core.ai_catalog import CONTENT_TYPE as CATALOG_TYPE
 from app.core.ai_catalog import build_catalog, render_catalog
+from app.core.ai_info import render_ai_info
 from app.core.audit_link import link_audit
 from app.core.bundle import (
     EFFORT_LABELS,
@@ -75,9 +77,13 @@ from app.core.components import (
     by_key,
 )
 from app.core.csv_source import parse_screaming_frog_csv
+from app.core.delivery import DeliveryReport, check_delivery
 from app.core.edits import EditTarget, apply_operations
 from app.core.evidence import JUDGED_BY, reports_for
+from app.core.filesets import LIST_CAP, file_sets_for
+from app.core.md_pages import render_md_pages, rewrite_links
 from app.core.metrics import DateRange
+from app.core.okf import render_okf
 from app.core.onboarding import (
     QUESTIONS,
     SiteBrief,
@@ -85,7 +91,15 @@ from app.core.onboarding import (
     split_embargoed,
 )
 from app.core.pipeline import rebuild
-from app.core.presentation import look_for, run_look, surface_look
+from app.core.presentation import (
+    delivery_look,
+    look_for,
+    priority_look,
+    run_look,
+    score_look,
+    share_look,
+    surface_look,
+)
 from app.core.pricing import SERP_CALL_USD, cost_of, rate_for, totals_of, usd
 from app.core.ranking import (
     PATTERN_AGENCY,
@@ -309,6 +323,15 @@ templates.env.globals["surface_look"] = surface_look
 # A run's status was spelled out inline in three templates, each deriving its
 # own pill colour, and one of them showed the enum's own wording.
 templates.env.globals["run_look"] = run_look
+# Three more that were still deriving colour inline. The guard that was meant to
+# catch them matched `pill {% if <word>.state`, and none of the four live
+# derivations were of that shape, so the test passed while the vocabulary drifted:
+# `bad` was carrying both "not published" and "Must", and `wait` -- which is not
+# in `Tone` at all -- was carrying "Should" and "has findings".
+templates.env.globals["score_look"] = score_look
+templates.env.globals["priority_look"] = priority_look
+templates.env.globals["share_look"] = share_look
+templates.env.globals["delivery_look"] = delivery_look
 
 
 def _asset_version(name: str) -> str:
@@ -339,7 +362,7 @@ templates.env.globals["sso_enabled"] = settings.sso_enabled
 templates.env.globals["allow_anonymous"] = settings.allow_anonymous
 templates.env.globals["llm_enabled"] = settings.llm_enabled
 templates.env.globals["firecrawl_enabled"] = settings.firecrawl_enabled
-templates.env.globals["size_check_enabled"] = settings.size_check_enabled
+templates.env.globals["size_check_enabled"] = settings.size_check_runnable
 
 oauth = build_oauth(settings) if settings.sso_enabled else None
 
@@ -574,7 +597,27 @@ async def create_run(
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
 
-    run = await repo.create_run(session, normalised, created_by=user.email)
+    # A run this domain already has and has never started is reused rather than
+    # duplicated. Two presses of one button wrote two rows and deferred two
+    # preflights -- nrma.com.au carries the pair, a minute apart, priced twice --
+    # and every abandoned onboarding left another row nothing would ever touch.
+    # Reuse is safe precisely because `pending` means no work has been done: the
+    # form's own cap and llms-full choice are written over whatever the stale row
+    # was carrying, so the operator gets the run they just asked for.
+    # `repo.domain_of`, not `urlparse(...).netloc`: the two disagree about `www.`
+    # and only the former matches what `create_run` writes into `Run.domain`.
+    run = await repo.pending_run_for_domain(session, repo.domain_of(normalised))
+    if run is None:
+        run = await repo.create_run(session, normalised, created_by=user.email)
+    else:
+        # Restamped, because the row is now this person's request. A stale pending
+        # run can be days old and someone else's -- redspot.com.au's was aaron's,
+        # six days cold -- and leaving the original name on it would credit the
+        # run, and its cost, to whoever last abandoned the form. `site_url` is
+        # rewritten for the same reason: the domain matched, but the scheme or the
+        # `www.` may not have, and the crawl uses this field, not the domain.
+        run.site_url = normalised
+        run.created_by = user.email
     run.max_pages = max_pages
     # Stored on the plan rather than in a column: it is a decision about this
     # run, it travels with the plan the operator approves, and it needs no
@@ -638,14 +681,14 @@ def _parse_facts(raw: str) -> dict[str, dict[str, str]]:
     return facts
 
 
-@app.get("/sites/{domain}/brief", response_class=HTMLResponse)
-async def brief_form(
-    request: Request,
-    domain: str,
-    run: str | None = None,
-    user: User = Depends(require_user),
-    session: AsyncSession = Depends(get_session),
-):
+async def _brief_form(request: Request, session, domain: str, user, *, capped: str = ""):
+    """The brief form as it stands, with nothing suggested.
+
+    Extracted because two routes render this: the plain GET, and the wizard when
+    it refuses. Both used to build the context inline, and `brief.html` reads
+    fourteen keys under `StrictUndefined` -- so the second copy was one forgotten
+    key away from a 500 on the page an operator lands on first.
+    """
     stored = await repo.load_brief(session, domain)
     return templates.TemplateResponse(
         request,
@@ -655,19 +698,32 @@ async def brief_form(
             "domain": domain,
             "questions": QUESTIONS,
             "answers": _brief_form_values(stored),
-            "run_id": run,
+            "run_id": request.query_params.get("run"),
             "drift_reason": request.query_params.get("drift"),
             "metrics": await repo.metrics_summary(session, domain),
             "imported": request.query_params.get("imported"),
             "import_notes": request.query_params.get("notes"),
-            "gsc_enabled": settings.gsc_enabled,
+            "gsc_credential_configured": settings.gsc_credential_configured,
+            "gsc_direct_read": settings.gsc_direct_read,
             "suggested": [],
             "reasoning": "",
             "llm_used": False,
             "dropped": [],
             "readiness": None,
+            "capped": capped,
         },
     )
+
+
+@app.get("/sites/{domain}/brief", response_class=HTMLResponse)
+async def brief_form(
+    request: Request,
+    domain: str,
+    run: str | None = None,
+    user: User = Depends(require_user),
+    session: AsyncSession = Depends(get_session),
+):
+    return await _brief_form(request, session, domain, user)
 
 
 @app.post("/sites/{domain}/brief/suggest", response_class=HTMLResponse)
@@ -687,6 +743,26 @@ async def suggest_brief_route(
     """
     settings = get_settings()
     site_url = f"https://{domain}"
+
+    # The third route that builds an `LLMClient` outside the job queue, and the
+    # last one to consult the ceiling the other two do. Checked before the recon
+    # rather than before the model call: the discovery below fetches the sitemap
+    # index, every group in it and the homepage, all of which is wasted once the
+    # answer is going to be a refusal -- and it is the client's server paying for
+    # that, not ours.
+    spent = await repo.spend_today(session, domain)
+    if spent >= settings.max_interactive_calls_per_day:
+        return await _brief_form(
+            request,
+            session,
+            domain,
+            user,
+            capped=(
+                f"Daily limit reached for this client: {spent} interactive calls today, "
+                f"against a ceiling of {settings.max_interactive_calls_per_day}. Nothing "
+                "was sent to the model. The form below is still yours to fill in."
+            ),
+        )
 
     recon = await discover(site_url, settings.crawl_user_agent)
     tech = await probe_tech(site_url, settings.crawl_user_agent)
@@ -765,12 +841,14 @@ async def suggest_brief_route(
             "metrics": await repo.metrics_summary(session, domain),
             "imported": None,
             "import_notes": None,
-            "gsc_enabled": settings.gsc_enabled,
+            "gsc_credential_configured": settings.gsc_credential_configured,
+            "gsc_direct_read": settings.gsc_direct_read,
             "suggested": filled,
             "reasoning": suggestion.get("_reasoning", ""),
             "llm_used": bool(suggestion),
             "dropped": suggestion.get("_dropped", []),
             "readiness": readiness,
+            "capped": "",
         },
     )
 
@@ -852,6 +930,7 @@ MAX_METRICS_UPLOAD = 25 * 1024 * 1024
 async def upload_metrics(
     request: Request,
     domain: str,
+    run: str | None = None,
     user: User = Depends(require_user),
     session: AsyncSession = Depends(get_session),
 ):
@@ -895,8 +974,15 @@ async def upload_metrics(
     await session.commit()
 
     notes = "; ".join(imported.notes)
+    # `run` is carried back deliberately. Uploading an export in the middle of
+    # onboarding used to drop it here, and the brief form rendered by the redirect
+    # then had no run id to post -- so answering the brief saved the answers and
+    # silently declined to start the run they were being answered for. That is how
+    # redspot.com.au sat unstarted for six days.
     return RedirectResponse(
-        f"/sites/{domain}/brief?imported={written}" + (f"&notes={quote(notes)}" if notes else ""),
+        f"/sites/{domain}/brief?imported={written}"
+        + (f"&notes={quote(notes)}" if notes else "")
+        + (f"&run={quote(run)}" if run else ""),
         status_code=status.HTTP_303_SEE_OTHER,
     )
 
@@ -928,7 +1014,7 @@ async def probe_site_live(session: AsyncSession, normalised: str):
     # the page is not waiting on a crawl.
     probe = await probe_site(normalised, settings.crawl_user_agent)
     tech = await probe_tech(normalised, settings.crawl_user_agent)
-    domain = urlparse(normalised).netloc
+    domain = repo.domain_of(normalised)
     brief = await repo.load_brief(session, domain)
 
     # Links come from a completed llms.txt run for the same domain. The two files
@@ -1006,6 +1092,7 @@ def _assemble(
     config,
     run,
     pages,
+    sections=None,
 ):
     """Build the document, catalog and bundle. No network, no database.
 
@@ -1059,18 +1146,91 @@ def _assemble(
     )
     doc.summary = f"> {brief.found_for}" if brief.found_for else ""
     doc.agent_guidance = f"Canonical site: {normalised}"
+    # A site that already serves llms.txt has `llms_txt_url` from the probe. One
+    # that does not, but whose handover contains a generated llms.txt, gets the
+    # path that file will occupy -- otherwise the bundle arrives with an agents.md
+    # that does not mention its own sibling, which is what AGT-013 caught on
+    # redspot. `_assemble` knows both facts and is the only place that does.
+    if not doc.llms_txt_url and run is not None and run.llmstxt:
+        doc.llms_txt_pending = f"{normalised.rstrip('/')}/llms.txt"
     doc.platform = tech.platform.value
     doc.notes.extend(tech.notes)
     catalog = build_catalog(probe, tech, site_name=doc.site_name)
     rendered_catalog = render_catalog(catalog) if catalog.worth_publishing else ""
+
+    # The three v2 artifacts, from the rows this run already stored. No crawl and
+    # no model call: `Page.markdown` is persisted per page, so the markdown twins
+    # and the OKF concepts are a re-projection of what the run already read. That
+    # is what makes them available for a run finished weeks ago.
+    #
+    # Excluded pages are left out. They are absent from llms.txt by the operator's
+    # decision, and a markdown twin of a page the index does not name is a file
+    # nothing links to.
+    included = [p.to_entry() for p in pages if getattr(p, "included", True)]
+    md = render_md_pages(included)
+    llms_txt = run.llmstxt if run else ""
+    if llms_txt and md.files:
+        llms_txt = rewrite_links(llms_txt, md.paths, normalised)
+
+    result = (
+        _result_from_rows(run, [p for p in pages if getattr(p, "included", True)], sections)
+        if run
+        else None
+    )
+    okf = (
+        render_okf(
+            normalised,
+            result.site_name or domain,
+            result.site_summary,
+            result.sections,
+            result.optional,
+            # The run's own date, not today's. Without it `render_okf` stamps
+            # `datetime.now()`, so every regeneration rewrote all 426 files with
+            # a new timestamp and nothing else -- measured on redspot: 426 of 426
+            # differing, every one of them by that line alone.
+            #
+            # A bundle that cannot be diffed against its predecessor cannot show
+            # a client what changed, and re-uploading it presents 426 modified
+            # files with no modified content. The timestamp should say when the
+            # concept was last built, which is when the run finished.
+            generated_on=(run.finished_at or run.created_at).date() if run else None,
+        )
+        if result is not None
+        else None
+    )
+
+    # Assembled before the bundle so the page can state what it links to, and
+    # only what the bundle is about to produce.
+    agents_md = render_agents_md(doc)
+    will_publish = {"/llms.txt"} if llms_txt else set()
+    if agents_md:
+        will_publish.add("/agents.md")
+    if run and run.llms_full:
+        will_publish.add("/llms-full.txt")
+    info = render_ai_info(
+        normalised,
+        (result.site_name if result else "")
+        or (config.label if config and config.label else domain),
+        result.site_summary if result else "",
+        brief,
+        result.sections if result else [],
+        verified_urls=frozenset(p.url for p in included),
+        published=frozenset(will_publish),
+    )
+
     bundle = build_bundle(
         normalised,
         brief,
         declared=declared,
-        llms_txt=(run.llmstxt if run else ""),
+        llms_txt=llms_txt,
         llms_full=(run.llms_full if run else ""),
-        agents_md=render_agents_md(doc),
+        agents_md=agents_md,
         ai_catalog=rendered_catalog,
+        md_files=md.files,
+        md_layout=md.layout,
+        ai_info=info.html,
+        ai_info_issues=info.copy_issues,
+        okf_files=(okf.files if okf else {}),
         sitemap_url=f"{normalised}/sitemap.xml",
         platform=tech.platform.value,
     )
@@ -1202,7 +1362,17 @@ async def _from_snapshot(session: AsyncSession, domain: str):
     pages = await repo.get_pages(session, run.id) if run is not None else []
 
     doc, catalog, bundle = _assemble(
-        normalised, domain, probe, tech, readiness, declared, brief, config, run, pages
+        normalised,
+        domain,
+        probe,
+        tech,
+        readiness,
+        declared,
+        brief,
+        config,
+        run,
+        pages,
+        await repo.get_sections(session, run.id) if run is not None else None,
     )
 
     # Stored refinements, replayed onto the freshly generated document. Operations
@@ -1339,7 +1509,7 @@ async def create_client(
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
-    domain = urlparse(normalised).netloc
+    domain = repo.domain_of(normalised)
     existing = await repo.load_site_config(session, domain)
     await repo.save_site_config(
         session,
@@ -1756,6 +1926,7 @@ async def import_screaming_frog(
     site_url: str = Form(...),
     export: UploadFile = File(...),
     max_urls: int = Form(0),
+    generate_full: bool = Form(False),
     user: User = Depends(require_user),
     session: AsyncSession = Depends(get_session),
 ):
@@ -1796,7 +1967,7 @@ async def import_screaming_frog(
             "that answered 200 are kept.",
         )
 
-    domain = urlparse(normalised).netloc
+    domain = repo.domain_of(normalised)
     off_site = [e.url for e in entries if domain not in urlparse(e.url).netloc]
     if off_site:
         # A pasted export from the wrong crawl is easy to do and expensive to
@@ -1808,10 +1979,34 @@ async def import_screaming_frog(
             f"different site. First was {off_site[0]}.",
         )
 
-    run = await repo.create_run(session, normalised, created_by=user.email, source=SOURCE_IMPORT)
-    run.max_pages = len(entries)
     brief = await repo.load_brief(session, domain)
     config = await repo.load_site_config(session, domain)
+
+    # Embargo applies to an import exactly as it does to a crawl. The patterns
+    # exist so certain pages are never stored, and an upload is a way for them to
+    # arrive that skips the fetch-time filter entirely.
+    #
+    # Filtered **before** the run is created, for two reasons. The counts below
+    # were taken from `entries` while it still held the embargoed rows, so a
+    # 500-row export with 50 embargoed showed "0 of 500" on a run that could only
+    # ever reach 450. And a refusal after `create_run` left the row behind:
+    # `session_scope` commits on success and `_import_error` returns a response
+    # rather than raising, so a rejected upload wrote a run that showed as pending
+    # forever and that `pending_run_for_domain` would later hand back as the
+    # existing run for this domain.
+    kept, suppressed = split_embargoed([e.url for e in entries], brief)
+    allowed = set(kept)
+    entries = [e for e in entries if e.url in allowed]
+    if not entries:
+        return _import_error(
+            request, user, "Every row in that export matches an embargo pattern for this client."
+        )
+
+    run = await repo.create_run(session, normalised, created_by=user.email, source=SOURCE_IMPORT)
+    run.max_pages = len(entries)
+    # Imports had no way to ask for this, so an imported run never had an
+    # llms-full.txt, and neither did any re-run of one (the flag is copied).
+    run.generate_full = bool(generate_full)
 
     plan = CrawlPlan(
         site_name=(config.label if config and config.label else domain),
@@ -1824,17 +2019,6 @@ async def import_screaming_frog(
     run.plan_source = SOURCE_IMPORT
     run.pattern = plan.site_pattern
     run.site_name = plan.site_name
-
-    # Embargo applies to an import exactly as it does to a crawl. The patterns
-    # exist so certain pages are never stored, and an upload is a way for them to
-    # arrive that skips the fetch-time filter entirely.
-    kept, suppressed = split_embargoed([e.url for e in entries], brief)
-    allowed = set(kept)
-    entries = [e for e in entries if e.url in allowed]
-    if not entries:
-        return _import_error(
-            request, user, "Every row in that export matches an embargo pattern for this client."
-        )
 
     await repo.replace_pages(session, run.id, entries)
     await repo.set_status(session, run, RunStatus.CRAWLING)
@@ -2095,6 +2279,12 @@ async def create_share(
         return _share_panel(request, domain, error="Unknown section.")
 
     wanted = days or settings.share_link_default_days
+    if wanted < 1:
+        # `days or default` guards 0 and nothing else, so -1 minted a link that
+        # was already expired. The client then gets the same "gone" page a revoked
+        # link produces, and the operator has no way to tell the two apart --
+        # which is worse than the refusal, because it looks like it worked.
+        return _share_panel(request, domain, error="A link has to last at least a day.")
     if wanted > settings.share_link_max_days:
         # Refused, never silently clamped: a link the operator believes lasts a
         # year and which dies in ninety days is the silent-cap failure the
@@ -2141,7 +2331,13 @@ async def revoke_share(
     """Not admin-only. Revoking is the safe direction, and needing an admin is how
     a link stays live over a weekend."""
     link = await repo.revoke_share_link(session, link_id, by=user.email, now=datetime.now(UTC))
-    if link is not None and link.domain != domain:
+    if link is None:
+        # It fell through to the redirect, so a revoke of a link that does not
+        # exist looked exactly like a successful one. The link is dead either
+        # way, but the operator could not tell a genuine 404 from a success --
+        # and the sibling branch below already answers this case with a 404.
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such link.")
+    if link.domain != domain:
         # The id is a UUID and the domain is in the path; they must agree, or the
         # revoke button on one client's page could act on another's row.
         await session.rollback()
@@ -2345,7 +2541,7 @@ async def agents_generate(
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
 
-    domain = urlparse(normalised).netloc
+    domain = repo.domain_of(normalised)
     await _check_and_store(session, normalised, domain, user.email)
 
     # Checking a site makes it a known client. Without this the snapshot exists,
@@ -2644,6 +2840,7 @@ async def refine_reset(
 async def agents_download(
     site: str,
     kind: str = "md",
+    file: str = "",
     user: User = Depends(require_user),
     session: AsyncSession = Depends(get_session),
 ):
@@ -2660,7 +2857,7 @@ async def agents_download(
     seen the age of.
     """
     normalised = normalise_site_url(site)
-    domain = urlparse(normalised).netloc
+    domain = repo.domain_of(normalised)
     view = await _from_snapshot(session, domain)
     if view is None:
         raise HTTPException(
@@ -2674,6 +2871,41 @@ async def agents_download(
     # through to the default and returned agents.md instead, which is a download
     # that looks like it worked.
     if (artifact := bundle.get(kind)) is not None:
+        # A directory artefact -- `md/`, `okf/` -- has no single body to serve.
+        # `getattr` because `Artifact.files` is being added in parallel with the
+        # screens that read it; an artefact without the field is a file and takes
+        # the branch below, which is also what an empty mapping means.
+        files = getattr(artifact, "files", None) or {}
+        if files:
+            if file:
+                # One file out of the set, for the reader who opened the
+                # inventory to check a single page. Exact-key lookup rather than
+                # a path join: the mapping *is* the allow-list, so nothing here
+                # can be talked into `../` by a crafted query string.
+                if file not in files:
+                    raise HTTPException(
+                        status.HTTP_404_NOT_FOUND,
+                        f"{artifact.name} has no file called {file}.",
+                    )
+                # Inline, not an attachment. Opening one page.md to read it is
+                # not a download, and prompting a Save dialog for every row in a
+                # 419-item list would make the inventory hostile to use.
+                return PlainTextResponse(files[file], media_type="text/plain; charset=utf-8")
+
+            # Deflated in memory. These are markdown, so they compress to a
+            # fraction, and the alternative -- a temp directory per download --
+            # puts a filesystem in the path of a GET.
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+                for path, body in sorted(files.items()):
+                    archive.writestr(path, body)
+            name = f"{artifact.name.rstrip('/')}.zip"
+            return Response(
+                buffer.getvalue(),
+                media_type="application/zip",
+                headers={"Content-Disposition": f'attachment; filename="{name}"'},
+            )
+
         return PlainTextResponse(
             artifact.body,
             headers={"Content-Disposition": f'attachment; filename="{artifact.name}"'},
@@ -2784,6 +3016,13 @@ def _component_context(request, user, domain, status, view) -> dict:
         # partial renders as "no checks exist" rather than as a pass.
         "reports": reports_for(view),
         "judged": JUDGED_BY,
+        # The two artefacts that are directories rather than files, reduced to
+        # what a row has to say about them. Alongside `reports` for the same
+        # reason: both are cheap projections of the bundle every
+        # component-bearing page already holds, and a route that forgot one
+        # would render a 419-file set as a broken download link.
+        "file_sets": file_sets_for(view),
+        "list_cap": LIST_CAP,
         # The share control, on every page that has something worth sharing.
         # Added here rather than to four route bodies for the reason `build_nav`
         # is a global: the one route that forgot would render a page whose Share
@@ -2896,7 +3135,36 @@ async def developer_handover(
             **_component_context(request, user, domain, site_status, view),
             "grouped": site_status.by_effort(),
             "total": len(site_status.for_developer()),
+            "delivery": await _delivery_report(session, domain, view),
         },
+    )
+
+
+async def _delivery_report(session: AsyncSession, domain: str, view) -> DeliveryReport | None:
+    """The pre-send check for this domain's handover, or None when there is nothing
+    to send yet.
+
+    Assembled here rather than in `_assemble` because it needs the run's `stats`
+    and the operator's brief, and `_assemble` is deliberately a pure function of
+    the probe. Every input already existed and none of them were in one place.
+    """
+    if view is None or not view.bundle.artifacts:
+        return None
+
+    bodies = {a.name: (a.body or "") for a in view.bundle.artifacts}
+    run = await repo.latest_complete_run(session, domain)
+    brief = await repo.load_brief(session, domain)
+
+    return check_delivery(
+        llms_txt=bodies.get("llms.txt", ""),
+        llms_full=bodies.get("llms-full.txt", ""),
+        agents_md=bodies.get("agents.md", ""),
+        expected_files=bodies,
+        directories={a.name: a.files for a in view.bundle.artifacts if a.files},
+        copy_issues=view.bundle.copy_issues,
+        run_stats=(run.stats if run else {}) or {},
+        must_appear=set(brief.must_appear) if brief else set(),
+        generate_full=bool(run and run.generate_full),
     )
 
 
@@ -2959,6 +3227,48 @@ async def run_detail(
             "status": RunStatus(run.status),
         },
     )
+
+
+@app.post("/runs/{run_id}/start")
+async def start_run(
+    run_id: UUID,
+    user: User = Depends(require_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Enqueue a run that was created but never deferred.
+
+    A run row is written by `create_run` *before* the brief gate, and the job is
+    only deferred if the brief is submitted with `?run=` still on the URL. Every
+    way of leaving that page without submitting it -- uploading a Search Console
+    export, which used to drop the parameter on the redirect, or simply
+    navigating away -- left a row nothing would ever pick up, with no control
+    anywhere to start it. Three runs across three operators sat like that for up
+    to eleven days.
+
+    Deliberately not a re-run: `rerun` clones, which is right for a run that has
+    something worth comparing against and wrong for one that never began. This
+    starts *this* row, so the id an operator is looking at is the id that runs.
+
+    Guarded to `pending` alone. `preflight_task` has no status check of its own --
+    it sets PREFLIGHT and later overwrites `run.plan` whatever it finds -- so
+    without this guard a double-submit would restart a finished run and destroy
+    its plan.
+    """
+    run = await repo.get_run(session, run_id)
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such run.")
+    if RunStatus(run.status) is not RunStatus.PENDING:
+        # Not an error worth a 4xx: the usual cause is a second click on a button
+        # the first click already consumed, and the run page shows the true state.
+        return RedirectResponse(f"/runs/{run_id}", status_code=status.HTTP_303_SEE_OTHER)
+
+    await repo.record_event(session, run.id, "preflight", f"Started by {user.email}")
+    await session.commit()
+
+    from app.jobs.tasks import preflight_task
+
+    await preflight_task.defer_async(run_id=str(run_id), requested_max_pages=run.max_pages or 0)
+    return RedirectResponse(f"/runs/{run_id}", status_code=status.HTTP_303_SEE_OTHER)
 
 
 @app.post("/runs/{run_id}/rerun")
@@ -3199,7 +3509,7 @@ async def edit_pages(
         run.pattern = chosen
 
     order = [name for name in form.getlist("section_order") if name]
-    result = _result_from_rows(run, pages)
+    result = _result_from_rows(run, pages, await repo.get_sections(session, run_id))
     rebuilt = rebuild(
         result,
         excluded_urls=excluded,
@@ -3266,8 +3576,38 @@ async def chat_edit(
         raise HTTPException(status.HTTP_409_CONFLICT, "Nothing generated yet.")
 
     pages = await repo.get_pages(session, run_id)
-    before = _result_from_rows(run, pages)
+    sections = await repo.get_sections(session, run_id)
+    before = _result_from_rows(run, pages, sections)
     excluded_urls = [page.url for page in pages if not page.included]
+
+    # The same ceiling the refine panel checks, and for the same reason: this is
+    # the tool's most expensive model on an operator-driven loop with no job
+    # bounding it. `repo.spend_today` existed and only one of the two routes
+    # consulted it, so a chat session could spend without limit while a refine
+    # session on the same client stopped at 120.
+    #
+    # Checked before the call and said out loud when it bites. A cap that
+    # presents as "the model had nothing to add" is the silent failure the
+    # conventions forbid.
+    spent = await repo.spend_today(session, run.domain)
+    if spent >= settings.max_interactive_calls_per_day:
+        session.add(
+            ChatMessage(run_id=run_id, role="user", body=message.strip(), author=user.email)
+        )
+        session.add(
+            ChatMessage(
+                run_id=run_id,
+                role="assistant",
+                body=(
+                    f"Daily limit reached for this client: {spent} interactive calls "
+                    f"today, against a ceiling of {settings.max_interactive_calls_per_day}. "
+                    "Nothing was sent to the model and nothing changed."
+                ),
+                author="model",
+            )
+        )
+        await session.commit()
+        return await _chat_panel(request, session, run_id, user)
 
     usage = LLMUsage()
     turn = await apply_chat_turn(
@@ -3344,11 +3684,12 @@ async def chat_edit(
     run.notes = target.notes
 
     rebuilt = rebuild(
-        _result_from_rows(run, pages),
+        _result_from_rows(run, pages, sections, target.renames),
         excluded_urls={page.url for page in pages if not page.included},
         site_name=run.site_name,
         site_summary=run.site_summary,
         section_order=target.section_order or None,
+        notes=target.notes,
     )
 
     # The gate. A new error-level issue means the edit broke the spec, so nothing
@@ -3358,7 +3699,16 @@ async def chat_edit(
     if now - was:
         await session.rollback()
         broke = ", ".join(sorted(now - was))
+        # The spend is re-recorded here, not just the messages. `record_spend`
+        # above ran inside the transaction this rollback discards, so a refused
+        # turn billed a gpt-4o call and reached the costs page as nothing --
+        # which is the defect that comment describes, reintroduced by the gate
+        # that was added after it. A refusal that cost money is exactly the row
+        # an operator needs when they wonder why a page did not change.
         async with session_scope() as fresh:
+            await repo.record_spend(
+                fresh, usage, domain=run.domain, run_id=run_id, spent_by=user.email
+            )
             fresh.add(
                 ChatMessage(run_id=run_id, role="user", body=message.strip(), author=user.email)
             )
@@ -3413,8 +3763,101 @@ async def _chat_panel(request: Request, session: AsyncSession, run_id: UUID, use
     return templates.TemplateResponse(
         request,
         "partials/chat.html",
-        {"user": user, "run": run, "messages": messages},
+        {
+            "user": user,
+            "run": run,
+            "messages": messages,
+            "revisions": await repo.recent_revisions(session, run_id),
+        },
     )
+
+
+@app.post("/runs/{run_id}/undo/{revision_id}", response_class=HTMLResponse)
+async def undo_edit(
+    request: Request,
+    run_id: UUID,
+    revision_id: int,
+    user: User = Depends(require_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Put the run back to how one revision found it.
+
+    Every chat turn has snapshotted the state it was about to change since the
+    table was written, and nothing has ever read one. `run.html` says plainly
+    "There is no undo", which was true of the product and not of the data.
+
+    The rows are restored and the file is then **re-rendered from them**, rather
+    than the stored text being written back. The text is downstream of the model:
+    restoring it alone would give an operator a file that reverts itself the next
+    time anything is re-rendered, which is the source tool's defect one layer
+    down and the reason this table snapshots `pages` at all.
+
+    Restoring does not delete the revision it restored from, and takes its own
+    snapshot first -- so undo is itself undoable, and an operator who reverts
+    the wrong turn is not stuck with it.
+    """
+    run = await repo.get_run(session, run_id)
+    if run is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such run.")
+
+    revisions = await repo.recent_revisions(session, run_id, limit=50)
+    revision = next((r for r in revisions if r.id == revision_id), None)
+    if revision is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "No such revision for this run.")
+
+    pages = await repo.get_pages(session, run_id)
+    session.add(
+        DocumentRevision(
+            run_id=run_id,
+            llmstxt=run.llmstxt,
+            llms_full=run.llms_full,
+            site_name=run.site_name,
+            site_summary=run.site_summary,
+            pages={
+                page.url: {
+                    "title": page.title,
+                    "description": page.description,
+                    "section": page.section_name,
+                    "is_optional": page.is_optional,
+                    "included": page.included,
+                }
+                for page in pages
+            },
+            reason=f"before undoing revision {revision_id}",
+            author=user.email,
+        )
+    )
+
+    restored = await repo.restore_revision(session, run, revision)
+    await session.flush()
+
+    # Re-render from the restored rows rather than trusting the stored text.
+    rows = await repo.get_pages(session, run_id)
+    rebuilt = rebuild(
+        _result_from_rows(run, rows, await repo.get_sections(session, run_id)),
+        excluded_urls={page.url for page in rows if not page.included},
+        site_name=run.site_name,
+        site_summary=run.site_summary,
+    )
+    await repo.store_result(session, run, rebuilt)
+
+    session.add(
+        ChatMessage(
+            run_id=run_id,
+            role="assistant",
+            body=(
+                f'Reverted to the state before "{revision.reason}". '
+                f"{restored} page{'' if restored == 1 else 's'} restored, and the files "
+                "were re-rendered from them."
+            ),
+            author="model",
+        )
+    )
+    await repo.record_event(
+        session, run_id, "undo", f"{user.email} reverted to revision {revision_id}"
+    )
+    await session.commit()
+    return await _chat_panel(request, session, run_id, user)
 
 
 # -- admin ------------------------------------------------------------------
@@ -3520,8 +3963,27 @@ async def admin_runs(
     return templates.TemplateResponse(request, "admin/runs.html", {"user": user, "rows": rows})
 
 
-def _result_from_rows(run, pages) -> GenerationResult:  # noqa: F821 -- forward ref for brevity
-    """Reconstruct a `GenerationResult` from stored rows, for re-rendering."""
+def _result_from_rows(run, pages, stored=None, renames=None) -> GenerationResult:  # noqa: F821
+    """Reconstruct a `GenerationResult` from stored rows, for re-rendering.
+
+    `stored` is the run's `SectionRow` list. Without it the section order and
+    description are re-derived from page order and lost respectively, which is
+    the defect `save_sections` says it exists to prevent -- one layer up from
+    where it was fixed:
+
+        "Sections are stored, not recomputed. `_rebuild_llmstxt` in the source
+        re-derived them from URL paths every time, which threw away both the
+        LLM's assignments and anything the user had renamed or reordered."
+
+    They *are* stored. `SectionRow.position` was written on every save and
+    `repo.get_sections` was written to read it, and nothing ever called it -- so
+    a chat turn that reordered sections had its order thrown away by the next
+    re-render, exactly as described.
+
+    Optional and defaulting to the old behaviour, because two of the five callers
+    reconstruct a result for comparison rather than for storage and have no
+    reason to hit the database for it.
+    """
     from app.core.models import GenerationResult, Section
 
     grouped: dict[str, list] = {}
@@ -3533,17 +3995,42 @@ def _result_from_rows(run, pages) -> GenerationResult:  # noqa: F821 -- forward 
         else:
             grouped.setdefault(page.section_name or "Pages", []).append(entry)
 
+    known = {row.name: row for row in (stored or [])}
+    # A rename happens on the page rows, so by the time we get here the stored
+    # row still carries the old name and matches nothing. Without this the
+    # renamed section falls into the unknown-name tail below: it jumps to the
+    # bottom of the file and loses its description, and `save_sections` then
+    # persists that as the truth.
+    #
+    # `apply_operations` already records the mapping; it simply had no way to
+    # reach this function. Caught by a dry run, not by a test -- the operation
+    # applied, the file rebuilt, and only the order was wrong.
+    for old_name, new_name in (renames or {}).items():
+        if old_name in known and new_name not in known:
+            known[new_name] = known.pop(old_name)
+    # Stored order first, then anything the rows know about that the section
+    # table does not -- a section can only appear here by a page naming it, and
+    # dropping one because it has no row would drop its pages with it.
+    ordered = [name for name in sorted(known, key=lambda n: known[n].position) if name in grouped]
+    ordered += [name for name in grouped if name not in known]
+
     return GenerationResult(
         site_url=run.site_url,
         site_name=run.site_name,
         site_summary=run.site_summary,
         pattern=run.pattern,
         sections=[
-            Section(name=name, pages=entries, position=position)
-            for position, (name, entries) in enumerate(grouped.items())
+            Section(
+                name=name,
+                description=known[name].description if name in known else "",
+                pages=grouped[name],
+                position=position,
+            )
+            for position, name in enumerate(ordered)
         ],
         optional=optional,
         llmstxt=run.llmstxt,
         llms_full=run.llms_full,
         pages_total=len(pages),
+        notes=run.notes,
     )

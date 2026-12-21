@@ -41,11 +41,16 @@ from app.core.components import ComponentState
 
 __all__ = [
     "RUN_LOOK",
+    "SHARE_LOOK",
     "SURFACE_LOOK",
     "Look",
     "Tone",
+    "delivery_look",
     "look_for",
+    "priority_look",
     "run_look",
+    "score_look",
+    "share_look",
     "surface_look",
 ]
 
@@ -104,6 +109,31 @@ _HOLDING: dict[ComponentState, str] = {
 }
 
 
+#: Files only an llms.txt run produces. When one is missing, the honest reason is
+#: that no finished run has produced it -- not that the tool cannot. The generic
+#: MISSING line told operators llms.txt was "not something this tool can
+#: generate", on the tool that exists to generate it, and they went looking for a
+#: developer instead of starting a run.
+_RUN_BUILT: dict[str, str] = {
+    "llms.txt": "Built by an llms.txt run. No finished run has produced it yet; "
+    "start one from the overview.",
+    "md/": "Built by an llms.txt run. No finished run has produced it yet; "
+    "start one from the overview.",
+    "okf/": "Built by an llms.txt run. No finished run has produced it yet; "
+    "start one from the overview.",
+    "llms-full.txt": 'Built by an llms.txt run with "Also build llms-full.txt" '
+    "ticked. No finished run has produced it yet.",
+}
+
+
+def _holding_for(status) -> str:
+    if status.state is ComponentState.MISSING:
+        built_by_run = _RUN_BUILT.get(status.component.artifact)
+        if built_by_run:
+            return built_by_run
+    return _HOLDING.get(status.state, "")
+
+
 def look_for(status) -> Look:
     """How one `ComponentStatus` should read.
 
@@ -119,7 +149,7 @@ def look_for(status) -> Look:
         return Look(NOT_APPLICABLE, Tone.QUIET)
     if state is ComponentState.LIVE:
         return Look(PUBLISHED, Tone.GOOD)
-    return Look(NOT_PUBLISHED, Tone.BAD, _HOLDING.get(state, ""))
+    return Look(NOT_PUBLISHED, Tone.BAD, _holding_for(status))
 
 
 #: The probe's own four-state vocabulary, for the overview's surface table.
@@ -145,6 +175,66 @@ def surface_look(surface) -> Look:
     return SURFACE_LOOK.get(value, Look(value.replace("_", " ") or "unknown", Tone.BUSY))
 
 
+#: A share link's own state. `live` is the only one that is a *claim about now*;
+#: the other two are history, and neither is a fault. Painting an expired link red
+#: put the colour that means "someone has to act" on a link that did exactly what
+#: it was minted to do.
+SHARE_LOOK: dict[str, Look] = {
+    "live": Look("live", Tone.GOOD),
+    "expired": Look("expired", Tone.QUIET, "It ran out; mint another if they still need it."),
+    "revoked": Look("revoked", Tone.QUIET, "Someone withdrew it."),
+}
+
+
+def share_look(state: str) -> Look:
+    return SHARE_LOOK.get(state, Look(state or "unknown", Tone.BUSY))
+
+
+def priority_look(priority) -> Look:
+    """How a Must / Should / Optional grade reads.
+
+    `Tone.BAD` on a Must is the same meaning it carries everywhere else -- someone
+    has to act -- so it does not collide. What did collide was the `wait` class
+    these tables reached for on a Should: lime is not in `Tone` at all, it survives
+    only for the "no LLM key" banner, and using it here gave one colour two jobs.
+
+    A Should and an Optional are graded, not faulted, so both are quiet. That the
+    grade deciding which of twenty-three components you must do is currently the
+    quietest thing on the card is a real problem, and it is a layout problem
+    rather than a colour one.
+    """
+    value = getattr(priority, "value", priority) or ""
+    return Look(str(value), Tone.BAD if str(value) == "Must" else Tone.QUIET)
+
+
+def delivery_look(report) -> Look:
+    """Whether a handover can go to a client as it stands.
+
+    `sendable` is `not defects` -- findings and limits do not block, because the
+    first is the deliverable and the second is a fact about it. So the chip has
+    two states and the red one means what red means everywhere else: someone has
+    to act, and it is us.
+    """
+    if getattr(report, "sendable", False):
+        return Look("Ready to send", Tone.GOOD)
+    return Look("Not ready", Tone.BAD, "There is a defect to fix before this goes out.")
+
+
+def score_look(report) -> Look:
+    """How a spec-check score reads.
+
+    Three outcomes, and the middle one is the reason this is a function. A file
+    with warnings and no errors is not failing and is not clean: painting it red
+    tells an operator to fix something that does not block a send, and painting it
+    green hides that the report has findings at all.
+    """
+    if getattr(report, "capped_by", "") == "error":
+        return Look("error", Tone.BAD, "A spec error. Do not send this file as it stands.")
+    if getattr(report, "failures", None):
+        return Look("findings", Tone.QUIET, "Nothing blocking; worth reading.")
+    return Look("clean", Tone.GOOD)
+
+
 #: What a crawl run is doing, in words rather than in the enum's own spelling.
 #:
 #: `run.html` and `index.html` each derived this inline, from the raw value with
@@ -152,10 +242,19 @@ def surface_look(surface) -> Look:
 #: names the state of the machine rather than telling the operator that *they*
 #: are the thing it is waiting for.
 #:
-#: Lime (`BUSY`) is right for every non-terminal state here: this is the
-#: in-progress meaning the colour was reserved for.
+#: Lime (`BUSY`) is right for every non-terminal state here *except* `pending`,
+#: which is the one that is not in progress at all: the row exists and nothing is
+#: working on it. It takes `QUIET`, the same tone as `cancelled`, so a run nobody
+#: started does not sit in the client list wearing the colour that means "working".
 RUN_LOOK: dict[str, Look] = {
-    "pending": Look("Queued", Tone.BUSY, "Waiting for a worker to pick it up."),
+    # Not "Queued". A run reaches `pending` the moment its row is written, which
+    # is *before* anything is deferred -- the job is only enqueued when the brief
+    # gate is passed. Calling that "Waiting for a worker" sent three separate
+    # investigations at the worker, which was idle and blameless every time:
+    # redspot.com.au, rentalcover.com and westpac.com.au all sat here for days
+    # with an empty queue. The status names the run's own state; the hint says
+    # plainly that nothing is waiting to pick it up, because nothing is.
+    "pending": Look("Not started", Tone.QUIET, "Nothing has been queued for this run yet."),
     "preflight": Look(
         "Sizing the site", Tone.BUSY, "Reading the sitemap before anything is spent."
     ),

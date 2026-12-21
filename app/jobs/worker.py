@@ -20,6 +20,7 @@ from app.runtime import configure_event_loop
 configure_event_loop()
 
 from app.jobs.queue import QUEUE_CRAWL, QUEUE_DEFAULT, app  # noqa: E402
+from app.jobs.recovery import fail_stalled_jobs  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,15 @@ async def main() -> None:
     )
 
     async with app.open_async():
+        # Before taking new work: a job left `doing` by a worker that was killed
+        # mid-job would otherwise leave its run showing "Crawling" forever.
+        try:
+            closed = await fail_stalled_jobs(app)
+            if closed:
+                logger.warning("closed %d stalled job(s) from a previous worker", closed)
+        except Exception:
+            logger.exception("stalled-job sweep failed; starting the worker anyway")
+
         stopping = asyncio.Event()
 
         def request_stop(*_: object) -> None:

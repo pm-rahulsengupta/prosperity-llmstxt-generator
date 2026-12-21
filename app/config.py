@@ -68,6 +68,14 @@ class Settings(BaseSettings):
     crawl_obey_robots: bool = True
     crawl_default_max_pages: int = 500
 
+    # --- Job limits ---------------------------------------------------------
+    # The worker runs one job at a time (see app/jobs/worker.py), so a job that
+    # never returns blocks every job queued after it. One generate job hung for
+    # 35 days in Dec 2026 and nothing else ran in that time. A deadline turns a
+    # hang into a failed run that says why.
+    job_timeout_preflight_minutes: int = Field(default=15, ge=1)
+    job_timeout_generate_minutes: int = Field(default=180, ge=5)
+
     # --- Firecrawl (last-resort fetch fallback, billed per page) -----------
     firecrawl_api_key: str = ""
 
@@ -128,6 +136,25 @@ class Settings(BaseSettings):
     # --- Size pre-check (DataForSEO `site:` query, one SERP call per site) -
     dataforseo_login: str = ""
     dataforseo_password: str = ""
+    #: Off by default, because the question it asks no longer has an answer.
+    #:
+    #: Google stopped returning an index estimate for a `site:` query. Measured
+    #: against `serp/google/organic/live/advanced` on 2026-09-09:
+    #:
+    #:     site:amazon.com    se_results_count 25    organic items 10
+    #:     site:nytimes.com   se_results_count 25    organic items 10
+    #:     site:reddit.com    se_results_count 26    organic items 10
+    #:
+    #: It is the page size, not the index size, for every domain. The check
+    #: records `NOT_AN_ESTIMATE` and is charged anyway -- one SERP call per run
+    #: to rediscover a permanent fact.
+    #:
+    #: This was previously derived from the credentials being present, which is
+    #: the actual defect: DataForSEO is configured here for keyword and SERP work
+    #: that has nothing to do with sizing, so every deployment that wanted those
+    #: paid for this. Wanting the credentials and wanting this check are
+    #: different decisions and now take different switches.
+    size_check_enabled: bool = False
     size_check_location_code: int = 2036  # Australia
     size_check_language_code: str = "en"
 
@@ -190,8 +217,15 @@ class Settings(BaseSettings):
         return bool(self.pagespeed_api_key)
 
     @property
-    def size_check_enabled(self) -> bool:
-        return bool(self.dataforseo_login and self.dataforseo_password)
+    def size_check_runnable(self) -> bool:
+        """Both the opt-in and the credentials. Either alone is not enough.
+
+        This was `size_check_enabled` and returned `bool(login and password)` --
+        so it answered "can we call DataForSEO", and every caller read it as
+        "should we". The field of that name is now the decision; this is the
+        capability, and the run needs both.
+        """
+        return bool(self.size_check_enabled and self.dataforseo_login and self.dataforseo_password)
 
     @property
     def audit_intake_open(self) -> bool:
@@ -226,8 +260,32 @@ class Settings(BaseSettings):
         return CanonicalPolicy(canonical_host=wanted)
 
     @property
-    def gsc_enabled(self) -> bool:
+    def gsc_credential_configured(self) -> bool:
+        """A service-account document is present in the environment.
+
+        What `gsc_enabled` actually measured. It was named for the capability and
+        computed from the credential, and the brief page rendered the difference
+        as "properties are read directly and need no upload" -- which is the one
+        sentence that stops an operator uploading.
+        """
         return bool(self.gsc_service_account_json or self.gsc_service_account_file)
+
+    @property
+    def gsc_direct_read(self) -> bool:
+        """Whether this tool can read Search Console itself. It cannot.
+
+        `gsc_credentials()` parses the document and is called by nothing.
+        `MetricsProvider` is a `Protocol` in `metrics.__all__` with no
+        implementation anywhere, and its `fetch()` does not use any of its three
+        parameters. So a configured credential buys nothing today.
+
+        A property returning a constant rather than a constant, because this is
+        the single place that changes on the day someone writes the provider --
+        and because a hard `False` at the call site would be a fact about the
+        deployment rather than about the code, which is what went wrong here the
+        first time.
+        """
+        return False
 
     def gsc_credentials(self) -> dict | None:
         """The service-account document, from whichever source is configured.
